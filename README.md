@@ -67,13 +67,16 @@ shows every option.
 ## CLI
 
 ```text
-nixit [--token <TOKEN>] --flake <REF> [-n|--dry-run] [-q]
+nixit [--token <TOKEN>] --flake <REF> [-n|--dry-run] [-v|--verbose] [-q]
 nixit [--token <TOKEN>] --export (--repo <OWNER/NAME>... | --flake <REF>)
 ```
 
 `nixit` creates missing repositories (empty) and reconciles every setting.
 Settings that need a branch are skipped while the repository is empty.
 `--dry-run` (`-n`) prints the planned changes without touching GitHub.
+`--verbose` (`-v`) also reports live state that the configuration does not
+manage (prefixed with `!`); it is left unchanged. Without `--verbose` that state
+is not shown.
 
 The flake is given with `--flake <REF>`, e.g. `.#myrepo` (one repository) or `.#`
 (every repository in `githubRepositories`). `--export` switches to read-only
@@ -216,6 +219,9 @@ Rulesets are matched to GitHub by `name`, which defaults to the configuration
 attribute key. When a ruleset is declared, `rules` and `bypass_actors` replace
 the live lists while `name`, `target`, `enforcement`, and `conditions` are
 merged over the live ruleset; undeclared fields and rulesets are left alone.
+With `--verbose`, undeclared live rulesets and undeclared rules, bypass actors,
+and `ref_name` lists are reported as informational notices (prefixed with `!`)
+but are never changed.
 Rule `parameters` are passed through to the GitHub API unchanged.
 
 `rules[].type` must be one of GitHub's rule types (`creation`, `update`,
