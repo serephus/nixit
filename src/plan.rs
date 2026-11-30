@@ -11,7 +11,8 @@ use crate::config::{
     RulesetConditions, RulesetConfig, RulesetTarget, Visibility, WorkflowPermission,
 };
 use crate::github::{
-    ActionsPermissions, CreateRepo, HttpApi, Repo, Ruleset, SelectedActions, WorkflowPermissions,
+    ActionsPermissions, CreateRepo, HttpApi, Repo, Ruleset, RulesetSummary, SelectedActions,
+    WorkflowPermissions,
 };
 
 /// A single user-visible difference.
@@ -33,6 +34,30 @@ impl Change {
             to: to.into(),
         }
     }
+}
+
+/// An informational difference that `nixit` deliberately leaves unchanged.
+#[derive(Debug, Clone)]
+pub struct Notice {
+    pub scope: String,
+    pub field: String,
+    /// Human-readable description of the live state.
+    pub message: String,
+}
+
+impl Notice {
+    fn new(scope: &str, field: &str, message: impl Into<String>) -> Self {
+        Self {
+            scope: scope.to_string(),
+            field: field.to_string(),
+            message: message.into(),
+        }
+    }
+}
+
+/// Describe a live value that is not managed by the configuration.
+fn unmanaged(value: impl std::fmt::Display) -> String {
+    format!("{value} (live, not managed; left unchanged)")
 }
 
 #[derive(Debug, Clone, Default)]
@@ -68,11 +93,17 @@ pub struct RepoPlan {
     pub actions: Option<ActionsPlan>,
     pub rulesets: Vec<RulesetPlan>,
     pub changes: Vec<Change>,
+    /// Differences in live state that the configuration does not manage.
+    pub notices: Vec<Notice>,
 }
 
 impl RepoPlan {
     pub fn has_changes(&self) -> bool {
         !self.changes.is_empty()
+    }
+
+    pub fn has_notices(&self) -> bool {
+        !self.notices.is_empty()
     }
 }
 
@@ -80,7 +111,7 @@ impl RepoPlan {
 ///
 /// A repository's owner comes from its own `owner` field, falling back to the
 /// authenticated user.
-pub fn build_plan(api: &HttpApi, config: &Config) -> Result<Vec<RepoPlan>> {
+pub fn build_plan(api: &HttpApi, config: &Config, verbose: bool) -> Result<Vec<RepoPlan>> {
     // The authenticated user is only needed for repositories without an owner.
     let login = if config.repos.values().any(|cfg| cfg.owner.is_none()) {
         Some(api.login()?)
@@ -95,7 +126,7 @@ pub fn build_plan(api: &HttpApi, config: &Config) -> Result<Vec<RepoPlan>> {
             .clone()
             .or_else(|| login.clone())
             .with_context(|| format!("no owner for repository `{key}`"))?;
-        plans.push(plan_repo(api, &owner, key, cfg)?);
+        plans.push(plan_repo(api, &owner, key, cfg, verbose)?);
     }
     Ok(plans)
 }
@@ -104,16 +135,23 @@ pub fn build_plan(api: &HttpApi, config: &Config) -> Result<Vec<RepoPlan>> {
 ///
 /// `key` is the configuration attribute key; the GitHub repository name is
 /// `cfg.name` when set, otherwise `key`.
-pub fn plan_repo(api: &HttpApi, owner: &str, key: &str, cfg: &RepoConfig) -> Result<RepoPlan> {
+pub fn plan_repo(
+    api: &HttpApi,
+    owner: &str,
+    key: &str,
+    cfg: &RepoConfig,
+    verbose: bool,
+) -> Result<RepoPlan> {
     let name = repo_name(key, cfg);
     let current = api.get_repo(owner, name)?;
     let exists = current.is_some();
     let repo = current.unwrap_or_default();
 
-    // Actions state is only needed when the configuration declares any actions
-    // settings. GitHub answers `409 Conflict` for `selected-actions` when the
-    // repository policy is not `selected`, so only ask for it when relevant.
-    let (perms, wf, sel) = if exists && cfg.actions.is_some() {
+    // Actions state is needed when the configuration declares actions settings
+    // and, in verbose mode, to report live allow-lists that are left alone.
+    // GitHub answers `409 Conflict` for `selected-actions` when the repository
+    // policy is not `selected`, so only ask for it when relevant.
+    let (perms, wf, sel) = if exists && (cfg.actions.is_some() || verbose) {
         let perms = api
             .get_actions_permissions(owner, name)?
             .unwrap_or_default();
@@ -144,6 +182,16 @@ pub fn plan_repo(api: &HttpApi, owner: &str, key: &str, cfg: &RepoConfig) -> Res
         }
         None => None,
     };
+
+    let mut notices = Vec::new();
+    if verbose && exists {
+        notices.extend(settings_notices(cfg, &repo));
+        if let Some(notice) = topics_notice(cfg, &repo.topics) {
+            notices.push(notice);
+        }
+        notices.extend(actions_notices(cfg.actions.as_ref(), perms, wf, &sel));
+    }
+
     let actions = cfg
         .actions
         .as_ref()
@@ -152,10 +200,11 @@ pub fn plan_repo(api: &HttpApi, owner: &str, key: &str, cfg: &RepoConfig) -> Res
         changes.extend(a.changes.iter().cloned());
     }
 
-    let rulesets = plan_rulesets(api, owner, name, exists, cfg)?;
-    for ruleset in &rulesets {
+    let (rule_plans, ruleset_notices) = plan_rulesets(api, owner, name, exists, cfg, verbose)?;
+    for ruleset in &rule_plans {
         changes.extend(ruleset.changes.iter().cloned());
     }
+    notices.extend(ruleset_notices);
 
     let create_spec = (!exists).then(|| build_create_spec(name, cfg));
     if !exists {
@@ -171,8 +220,9 @@ pub fn plan_repo(api: &HttpApi, owner: &str, key: &str, cfg: &RepoConfig) -> Res
         settings: (!settings.is_empty()).then_some(settings),
         topics,
         actions,
-        rulesets,
+        rulesets: rule_plans,
         changes,
+        notices,
     })
 }
 
@@ -400,6 +450,191 @@ fn settings_patch(cfg: &RepoConfig, repo: &Repo) -> (Map<String, Value>, Vec<Cha
     (patch, changes)
 }
 
+/// Report every live setting the configuration does not declare. These values
+/// are left untouched; they are surfaced only so the unmanaged state is visible.
+fn settings_notices(cfg: &RepoConfig, repo: &Repo) -> Vec<Notice> {
+    let mut notices = Vec::new();
+
+    push_live_notice(
+        &mut notices,
+        "",
+        "visibility",
+        cfg.visibility.is_some(),
+        Some(if repo.private { "private" } else { "public" }),
+    );
+    push_live_notice(
+        &mut notices,
+        "",
+        "description",
+        cfg.description.is_some(),
+        repo.description
+            .as_deref()
+            .filter(|description| !description.is_empty()),
+    );
+    push_live_notice(
+        &mut notices,
+        "",
+        "homepage",
+        cfg.homepage.is_some(),
+        repo.homepage
+            .as_deref()
+            .filter(|homepage| !homepage.is_empty()),
+    );
+
+    let features = cfg.features.as_ref();
+    for (name, feature, live) in [
+        (
+            "wiki",
+            features.and_then(|f| f.wiki.as_ref()),
+            repo.has_wiki,
+        ),
+        (
+            "issues",
+            features.and_then(|f| f.issues.as_ref()),
+            repo.has_issues,
+        ),
+        (
+            "projects",
+            features.and_then(|f| f.projects.as_ref()),
+            repo.has_projects,
+        ),
+        (
+            "discussions",
+            features.and_then(|f| f.discussions.as_ref()),
+            repo.has_discussions,
+        ),
+    ] {
+        let declared = feature.and_then(|toggle| toggle.enable);
+        push_live_notice(
+            &mut notices,
+            &format!("features.{name}"),
+            "enable",
+            declared.is_some(),
+            live,
+        );
+    }
+
+    push_live_notice(
+        &mut notices,
+        "",
+        "is_template",
+        cfg.is_template.is_some(),
+        repo.is_template,
+    );
+    push_live_notice(
+        &mut notices,
+        "",
+        "is_archived",
+        cfg.is_archived.is_some(),
+        repo.archived,
+    );
+    push_live_notice(
+        &mut notices,
+        "",
+        "allow_forking",
+        cfg.allow_forking.is_some(),
+        repo.allow_forking,
+    );
+
+    let pull = cfg.pull.as_ref();
+    let merge = pull.and_then(|pull| pull.merge.as_ref());
+    push_live_notice(
+        &mut notices,
+        "pull.merge",
+        "enable",
+        merge.and_then(|merge| merge.enable).is_some(),
+        repo.allow_merge_commit,
+    );
+    push_live_notice(
+        &mut notices,
+        "pull.merge",
+        "commit_title",
+        merge.and_then(|merge| merge.commit_title).is_some(),
+        repo.merge_commit_title.as_deref(),
+    );
+    push_live_notice(
+        &mut notices,
+        "pull.merge",
+        "commit_message",
+        merge.and_then(|merge| merge.commit_message).is_some(),
+        repo.merge_commit_message.as_deref(),
+    );
+    let squash = pull.and_then(|pull| pull.squash.as_ref());
+    push_live_notice(
+        &mut notices,
+        "pull.squash",
+        "enable",
+        squash.and_then(|squash| squash.enable).is_some(),
+        repo.allow_squash_merge,
+    );
+    push_live_notice(
+        &mut notices,
+        "pull.squash",
+        "commit_title",
+        squash.and_then(|squash| squash.commit_title).is_some(),
+        repo.squash_merge_commit_title.as_deref(),
+    );
+    push_live_notice(
+        &mut notices,
+        "pull.squash",
+        "commit_message",
+        squash.and_then(|squash| squash.commit_message).is_some(),
+        repo.squash_merge_commit_message.as_deref(),
+    );
+    push_live_notice(
+        &mut notices,
+        "pull.rebase",
+        "enable",
+        pull.and_then(|pull| pull.rebase.as_ref())
+            .and_then(|toggle| toggle.enable)
+            .is_some(),
+        repo.allow_rebase_merge,
+    );
+    push_live_notice(
+        &mut notices,
+        "pull",
+        "auto_merge",
+        pull.and_then(|pull| pull.auto_merge).is_some(),
+        repo.allow_auto_merge,
+    );
+    push_live_notice(
+        &mut notices,
+        "pull",
+        "delete_branch_on_merge",
+        pull.and_then(|pull| pull.delete_branch_on_merge).is_some(),
+        repo.delete_branch_on_merge,
+    );
+    push_live_notice(
+        &mut notices,
+        "pull",
+        "update_branch",
+        pull.and_then(|pull| pull.update_branch).is_some(),
+        repo.allow_update_branch,
+    );
+    push_live_notice(
+        &mut notices,
+        "pull",
+        "web_commit_signoff_required",
+        pull.and_then(|pull| pull.web_commit_signoff_required)
+            .is_some(),
+        repo.web_commit_signoff_required,
+    );
+
+    notices
+}
+
+fn push_live_notice<T: std::fmt::Display>(
+    notices: &mut Vec<Notice>,
+    scope: &str,
+    field: &str,
+    declared: bool,
+    live: Option<T>,
+) {
+    if !declared && let Some(value) = live {
+        notices.push(Notice::new(scope, field, unmanaged(value)));
+    }
+}
+
 fn push_toggle(
     patch: &mut Map<String, Value>,
     changes: &mut Vec<Change>,
@@ -422,6 +657,91 @@ fn topics_change(cfg: &RepoConfig, current: &[String]) -> Option<Change> {
     }
     let from = (!current.is_empty()).then(|| current.join(", "));
     Some(Change::new("", "topics", from, declared.join(", ")))
+}
+
+/// Report live topics when the configuration does not manage topics at all.
+fn topics_notice(cfg: &RepoConfig, current: &[String]) -> Option<Notice> {
+    if cfg.topics.is_some() || current.is_empty() {
+        return None;
+    }
+    Some(Notice::new(
+        "",
+        "topics",
+        unmanaged(format!("[{}]", current.join(", "))),
+    ))
+}
+
+/// Report live action allow-list patterns when they are not declared.
+fn actions_notices(
+    cfg: Option<&ActionsConfig>,
+    perms: ActionsPermissions,
+    wf: WorkflowPermissions,
+    sel: &SelectedActions,
+) -> Vec<Notice> {
+    let mut notices = Vec::new();
+    push_live_notice(
+        &mut notices,
+        "actions",
+        "enable",
+        cfg.and_then(|cfg| cfg.enable).is_some(),
+        Some(perms.enabled),
+    );
+    push_live_notice(
+        &mut notices,
+        "actions",
+        "policy",
+        cfg.and_then(|cfg| cfg.policy).is_some(),
+        Some(allowed_actions_str(perms.allowed_actions)),
+    );
+    push_live_notice(
+        &mut notices,
+        "actions",
+        "default_token_permissions",
+        cfg.and_then(|cfg| cfg.default_token_permissions).is_some(),
+        Some(workflow_permission_str(wf.default_workflow_permissions)),
+    );
+    push_live_notice(
+        &mut notices,
+        "actions",
+        "allow_pr_approval",
+        cfg.and_then(|cfg| cfg.allow_pr_approval).is_some(),
+        Some(wf.can_approve_pull_request_reviews),
+    );
+
+    let desired_policy = cfg
+        .and_then(|cfg| cfg.policy)
+        .unwrap_or(perms.allowed_actions);
+    if desired_policy == AllowedActions::Selected {
+        let selected = cfg.and_then(|cfg| cfg.selected.as_ref());
+        push_live_notice(
+            &mut notices,
+            "actions.selected",
+            "github_owned",
+            selected
+                .and_then(|selected| selected.github_owned)
+                .is_some(),
+            Some(sel.github_owned_allowed),
+        );
+        push_live_notice(
+            &mut notices,
+            "actions.selected",
+            "verified",
+            selected.and_then(|selected| selected.verified).is_some(),
+            Some(sel.verified_allowed),
+        );
+        if selected
+            .and_then(|selected| selected.patterns.as_ref())
+            .is_none()
+            && !sel.patterns_allowed.is_empty()
+        {
+            notices.push(Notice::new(
+                "actions.selected",
+                "patterns",
+                unmanaged(format!("[{}]", sel.patterns_allowed.join(", "))),
+            ));
+        }
+    }
+    notices
 }
 
 fn plan_actions(
@@ -531,18 +851,35 @@ fn plan_rulesets(
     repo: &str,
     exists: bool,
     cfg: &RepoConfig,
-) -> Result<Vec<RulesetPlan>> {
-    let Some(ruleset_cfgs) = &cfg.rulesets else {
-        return Ok(Vec::new());
-    };
-
+    verbose: bool,
+) -> Result<(Vec<RulesetPlan>, Vec<Notice>)> {
     let existing = if exists {
-        api.list_rulesets(owner, repo)?
+        match &cfg.rulesets {
+            Some(_) => api.list_rulesets(owner, repo)?,
+            None if verbose => api.list_rulesets_optional(owner, repo)?.unwrap_or_default(),
+            None => Vec::new(),
+        }
     } else {
         Vec::new()
     };
 
     let mut plans = Vec::new();
+    let mut notices = Vec::new();
+
+    let Some(ruleset_cfgs) = &cfg.rulesets else {
+        if verbose {
+            for summary in &existing {
+                notices.push(undeclared_ruleset_notice(summary));
+            }
+        }
+        return Ok((plans, notices));
+    };
+
+    let declared_names: BTreeSet<&str> = ruleset_cfgs
+        .iter()
+        .map(|(key, ruleset)| ruleset.name.as_deref().unwrap_or(key))
+        .collect();
+
     for (key, ruleset) in ruleset_cfgs {
         let name = ruleset.name.as_deref().unwrap_or(key);
         let current = existing
@@ -550,11 +887,128 @@ fn plan_rulesets(
             .find(|summary| summary.name == name)
             .map(|summary| api.get_ruleset(owner, repo, summary.id))
             .transpose()?;
+        if verbose && let Some(current) = current.as_ref() {
+            notices.extend(ruleset_notices(key, ruleset, current));
+        }
         if let Some(plan) = plan_ruleset(key, name, ruleset, current.as_ref()) {
             plans.push(plan);
         }
     }
-    Ok(plans)
+
+    if verbose {
+        for summary in &existing {
+            if !declared_names.contains(summary.name.as_str()) {
+                notices.push(undeclared_ruleset_notice(summary));
+            }
+        }
+    }
+
+    Ok((plans, notices))
+}
+
+fn undeclared_ruleset_notice(summary: &RulesetSummary) -> Notice {
+    Notice::new(
+        "rulesets",
+        &summary.name,
+        format!(
+            "live ruleset id {} is not declared; left unchanged",
+            summary.id
+        ),
+    )
+}
+
+/// Informational differences in a live ruleset that are intentionally not
+/// reconciled, because the configuration does not declare the corresponding
+/// field.
+fn ruleset_notices(key: &str, cfg: &RulesetConfig, current: &Ruleset) -> Vec<Notice> {
+    let scope = format!("rulesets.{key}");
+    let mut notices = Vec::new();
+
+    if cfg.target.is_none()
+        && let Some(target) = &current.target
+    {
+        notices.push(Notice::new(&scope, "target", unmanaged(target)));
+    }
+    if cfg.enforcement.is_none() {
+        notices.push(Notice::new(
+            &scope,
+            "enforcement",
+            unmanaged(&current.enforcement),
+        ));
+    }
+
+    if cfg.bypass_actors.is_none()
+        && let Some(actors) = &current.bypass_actors
+        && !actors.is_empty()
+    {
+        notices.push(Notice::new(
+            &scope,
+            "bypass_actors",
+            unmanaged(display_value(&canonicalize(&Value::Array(actors.clone())))),
+        ));
+    }
+
+    if cfg.rules.is_none()
+        && let Some(rules) = &current.rules
+        && !rules.is_empty()
+    {
+        notices.push(Notice::new(
+            &scope,
+            "rules",
+            unmanaged(display_value(&canonicalize(&Value::Array(rules.clone())))),
+        ));
+    }
+
+    notices.extend(ref_name_notices(&scope, cfg, current));
+    notices
+}
+
+/// Report live `ref_name` include/exclude lists that the configuration leaves
+/// alone. Declared sides replace the live list, undeclared sides are carried
+/// over from GitHub and are surfaced here.
+fn ref_name_notices(scope: &str, cfg: &RulesetConfig, current: &Ruleset) -> Vec<Notice> {
+    let Some(current_ref) = current
+        .conditions
+        .as_ref()
+        .and_then(|conditions| conditions.get("ref_name"))
+    else {
+        return Vec::new();
+    };
+
+    let declared_ref = cfg
+        .conditions
+        .as_ref()
+        .and_then(|conditions| conditions.ref_name.as_ref());
+
+    let Some(declared_ref) = declared_ref else {
+        return vec![Notice::new(
+            scope,
+            "conditions.ref_name",
+            unmanaged(display_value(&canonicalize(current_ref))),
+        )];
+    };
+
+    let mut notices = Vec::new();
+    for (declared, live_key) in [
+        (declared_ref.include.is_some(), "include"),
+        (declared_ref.exclude.is_some(), "exclude"),
+    ] {
+        if declared {
+            continue;
+        }
+        if let Some(items) = current_ref
+            .get(live_key)
+            .and_then(Value::as_array)
+            .filter(|items| !items.is_empty())
+        {
+            notices.push(Notice::new(
+                scope,
+                &format!("conditions.ref_name.{live_key}"),
+                unmanaged(display_value(&canonicalize(&Value::Array(items.clone())))),
+            ));
+        }
+    }
+    notices
 }
 
 /// Plan a single ruleset, or `None` when it already matches.
@@ -1025,7 +1479,7 @@ mod tests {
     use crate::config::{
         ActionsConfig, FeaturesConfig, MergeCommitMessage, MergeCommitTitle, MergeConfig,
         PullRequestConfig, RefNameCondition, SelectedActionsConfig, SquashCommitTitle,
-        SquashConfig, Toggle,
+        SquashConfig, Toggle, WorkflowPermission,
     };
     use serde_json::json;
 
@@ -1347,6 +1801,204 @@ mod tests {
             })]),
         };
         assert!(plan_ruleset("main", "main", &cfg, Some(&current)).is_none());
+    }
+
+    #[test]
+    fn undeclared_live_bypass_actors_are_reported_as_notices() {
+        let cfg = RulesetConfig {
+            target: Some(RulesetTarget::Branch),
+            enforcement: Some(Enforcement::Active),
+            ..Default::default()
+        };
+        let current = Ruleset {
+            id: 1,
+            name: "main".into(),
+            target: Some("branch".into()),
+            enforcement: "active".into(),
+            bypass_actors: Some(vec![json!({
+                "actor_id": 5,
+                "actor_type": "RepositoryRole",
+                "bypass_mode": "always"
+            })]),
+            conditions: None,
+            rules: None,
+        };
+        let notices = ruleset_notices("main", &cfg, &current);
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].scope, "rulesets.main");
+        assert_eq!(notices[0].field, "bypass_actors");
+        assert!(notices[0].message.contains("RepositoryRole"));
+    }
+
+    #[test]
+    fn declared_or_empty_bypass_actors_are_not_noticed() {
+        let current = Ruleset {
+            id: 1,
+            name: "main".into(),
+            target: Some("branch".into()),
+            enforcement: "active".into(),
+            bypass_actors: Some(vec![json!({
+                "actor_type": "OrganizationAdmin",
+                "bypass_mode": "always"
+            })]),
+            conditions: None,
+            rules: None,
+        };
+        let declared = RulesetConfig {
+            target: Some(RulesetTarget::Branch),
+            enforcement: Some(Enforcement::Active),
+            bypass_actors: Some(Vec::new()),
+            ..Default::default()
+        };
+        assert!(ruleset_notices("main", &declared, &current).is_empty());
+
+        let mut empty_live = current;
+        empty_live.bypass_actors = Some(Vec::new());
+        assert!(ruleset_notices("main", &declared, &empty_live).is_empty());
+    }
+
+    #[test]
+    fn undeclared_rules_and_ref_name_lists_are_reported_as_notices() {
+        let cfg = RulesetConfig {
+            target: Some(RulesetTarget::Branch),
+            enforcement: Some(Enforcement::Active),
+            ..Default::default()
+        };
+        let current = Ruleset {
+            id: 1,
+            name: "main".into(),
+            target: Some("branch".into()),
+            enforcement: "active".into(),
+            bypass_actors: None,
+            conditions: Some(json!({
+                "ref_name": {
+                    "include": ["~DEFAULT_BRANCH"],
+                    "exclude": ["refs/heads/dev"]
+                }
+            })),
+            rules: Some(vec![json!({ "type": "deletion" })]),
+        };
+        let notices = ruleset_notices("main", &cfg, &current);
+        let fields: Vec<&str> = notices.iter().map(|notice| notice.field.as_str()).collect();
+        assert_eq!(fields, ["rules", "conditions.ref_name"]);
+    }
+
+    #[test]
+    fn only_undeclared_ref_name_sides_are_reported() {
+        let cfg = RulesetConfig {
+            target: Some(RulesetTarget::Branch),
+            enforcement: Some(Enforcement::Active),
+            conditions: Some(RulesetConditions {
+                ref_name: Some(RefNameCondition {
+                    include: Some(vec!["~DEFAULT_BRANCH".into()]),
+                    exclude: None,
+                }),
+            }),
+            ..Default::default()
+        };
+        let current = Ruleset {
+            id: 1,
+            name: "main".into(),
+            target: Some("branch".into()),
+            enforcement: "active".into(),
+            bypass_actors: None,
+            conditions: Some(json!({
+                "ref_name": {
+                    "include": ["~DEFAULT_BRANCH"],
+                    "exclude": ["refs/heads/dev"]
+                }
+            })),
+            rules: None,
+        };
+        let notices = ruleset_notices("main", &cfg, &current);
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].field, "conditions.ref_name.exclude");
+        assert!(notices[0].message.contains("refs/heads/dev"));
+    }
+
+    #[test]
+    fn undeclared_live_rulesets_are_reported_by_name() {
+        let summary = RulesetSummary {
+            id: 7,
+            name: "release".into(),
+        };
+        let notice = undeclared_ruleset_notice(&summary);
+        assert_eq!(notice.scope, "rulesets");
+        assert_eq!(notice.field, "release");
+        assert!(notice.message.contains("id 7"));
+    }
+
+    #[test]
+    fn undeclared_live_topics_are_reported() {
+        let cfg = RepoConfig::default();
+        let topics = vec!["rust".to_string(), "nix".to_string()];
+        let notice = topics_notice(&cfg, &topics).expect("expected a notice");
+        assert_eq!(notice.field, "topics");
+        assert!(notice.message.contains("rust, nix"));
+        assert!(topics_notice(&cfg, &[]).is_none());
+        let declared = RepoConfig {
+            topics: Some(Vec::new()),
+            ..Default::default()
+        };
+        assert!(topics_notice(&declared, &topics).is_none());
+    }
+
+    #[test]
+    fn undeclared_action_allow_list_patterns_are_reported() {
+        let cfg = ActionsConfig {
+            enable: Some(true),
+            policy: Some(AllowedActions::Selected),
+            selected: Some(SelectedActionsConfig {
+                github_owned: Some(true),
+                verified: Some(false),
+                patterns: None,
+            }),
+            default_token_permissions: Some(WorkflowPermission::Read),
+            allow_pr_approval: Some(false),
+        };
+        let perms = ActionsPermissions {
+            enabled: true,
+            allowed_actions: AllowedActions::Selected,
+        };
+        let wf = WorkflowPermissions {
+            default_workflow_permissions: WorkflowPermission::Read,
+            can_approve_pull_request_reviews: false,
+        };
+        let sel = SelectedActions {
+            patterns_allowed: vec!["actions/*".into()],
+            ..Default::default()
+        };
+        let notices = actions_notices(Some(&cfg), perms, wf, &sel);
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].scope, "actions.selected");
+        assert_eq!(notices[0].field, "patterns");
+        assert!(notices[0].message.contains("actions/*"));
+    }
+
+    #[test]
+    fn undeclared_scalar_settings_are_reported() {
+        let repo = Repo {
+            private: true,
+            description: Some("live description".into()),
+            has_wiki: Some(false),
+            allow_auto_merge: Some(true),
+            ..Default::default()
+        };
+        let notices = settings_notices(&RepoConfig::default(), &repo);
+        let fields: Vec<String> = notices
+            .iter()
+            .map(|notice| {
+                if notice.scope.is_empty() {
+                    notice.field.clone()
+                } else {
+                    format!("{}.{}", notice.scope, notice.field)
+                }
+            })
+            .collect();
+        assert!(fields.iter().any(|field| field == "visibility"));
+        assert!(fields.iter().any(|field| field == "description"));
+        assert!(fields.iter().any(|field| field == "features.wiki.enable"));
+        assert!(fields.iter().any(|field| field == "pull.auto_merge"));
     }
 
     #[test]

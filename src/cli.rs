@@ -39,6 +39,10 @@ struct Cli {
     #[arg(short = 'n', long)]
     dry_run: bool,
 
+    /// Also report live settings that the configuration does not manage.
+    #[arg(short = 'v', long)]
+    verbose: bool,
+
     /// Suppress per-repository progress output.
     #[arg(short, long)]
     quiet: bool,
@@ -69,9 +73,9 @@ fn execute(cli: Cli) -> Result<()> {
     }
 
     let config = resolve_config(&cli)?;
-    let plans = plan::build_plan(&api, &config)?;
+    let plans = plan::build_plan(&api, &config, cli.verbose)?;
     if cli.dry_run {
-        display::print_plan(&plans);
+        display::print_plan(&plans, cli.verbose);
         return Ok(());
     }
 
@@ -95,7 +99,7 @@ fn execute(cli: Cli) -> Result<()> {
         let plan = if plan.exists {
             plan
         } else {
-            match create_repository(&api, &config, plan, login.as_deref()) {
+            match create_repository(&api, &config, plan, login.as_deref(), cli.verbose) {
                 Ok(fresh) => {
                     if !cli.quiet {
                         println!("{} {target}", "created:".green());
@@ -113,6 +117,9 @@ fn execute(cli: Cli) -> Result<()> {
         if !plan.has_changes() {
             if !cli.quiet {
                 println!("up to date: {target}");
+                if cli.verbose {
+                    display::print_notices(&plan.notices);
+                }
             }
             continue;
         }
@@ -121,6 +128,9 @@ fn execute(cli: Cli) -> Result<()> {
         if repo_failures.is_empty() {
             if !cli.quiet {
                 println!("{} {target}", "applied:".green());
+                if cli.verbose {
+                    display::print_notices(&plan.notices);
+                }
             }
         } else {
             failures.extend(
@@ -143,6 +153,7 @@ fn create_repository(
     config: &Config,
     plan: &RepoPlan,
     login: Option<&str>,
+    verbose: bool,
 ) -> std::result::Result<RepoPlan, apply::Failure> {
     let login = login.expect("the login is fetched when a repository is missing");
     if plan.owner != login {
@@ -163,11 +174,16 @@ fn create_repository(
         operation: "create repository".to_string(),
         error,
     })?;
-    plan::plan_repo(api, &plan.owner, &plan.key, &config.repos[&plan.key]).map_err(|error| {
-        apply::Failure {
-            operation: "read created repository".to_string(),
-            error,
-        }
+    plan::plan_repo(
+        api,
+        &plan.owner,
+        &plan.key,
+        &config.repos[&plan.key],
+        verbose,
+    )
+    .map_err(|error| apply::Failure {
+        operation: "read created repository".to_string(),
+        error,
     })
 }
 
@@ -272,6 +288,12 @@ mod tests {
             Cli::try_parse_from(["nixit", "--export", "--repo", "me/a", "--repo", "me/b"]).unwrap();
         assert!(cli.export);
         assert_eq!(cli.repo, vec!["me/a", "me/b"]);
+    }
+
+    #[test]
+    fn parses_verbose() {
+        assert!(Cli::try_parse_from(["nixit", "--verbose"]).unwrap().verbose);
+        assert!(Cli::try_parse_from(["nixit", "-v"]).unwrap().verbose);
     }
 
     #[test]

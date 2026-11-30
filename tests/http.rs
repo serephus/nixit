@@ -220,6 +220,7 @@ async fn sync_repo_continues_after_a_failure() {
             actions: None,
             rulesets: Vec::new(),
             changes: Vec::new(),
+            notices: Vec::new(),
         };
         nixit::apply::sync_repo(&api, &plan)
     })
@@ -279,6 +280,7 @@ async fn sync_repo_creates_and_updates_rulesets() {
                 },
             ],
             changes: Vec::new(),
+            notices: Vec::new(),
         };
         nixit::apply::sync_repo(&api, &plan)
     })
