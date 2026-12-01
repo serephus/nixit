@@ -325,6 +325,24 @@ fn settings_patch(cfg: &RepoConfig, repo: &Repo) -> (Map<String, Value>, Vec<Cha
     );
 
     if let Some(pull) = &cfg.pull {
+        push_bool(
+            &mut patch,
+            &mut changes,
+            "pull",
+            "enable",
+            "has_pull_requests",
+            pull.enable,
+            repo.has_pull_requests.unwrap_or(true),
+        );
+        push_choice(
+            &mut patch,
+            &mut changes,
+            "pull",
+            "creation_policy",
+            "pull_request_creation_policy",
+            pull.creation_policy.map(|policy| policy.api_str()),
+            repo.pull_request_creation_policy.as_deref(),
+        );
         push_toggle(
             &mut patch,
             &mut changes,
@@ -537,6 +555,20 @@ fn settings_notices(cfg: &RepoConfig, repo: &Repo) -> Vec<Notice> {
     );
 
     let pull = cfg.pull.as_ref();
+    push_live_notice(
+        &mut notices,
+        "pull",
+        "enable",
+        pull.and_then(|pull| pull.enable).is_some(),
+        repo.has_pull_requests,
+    );
+    push_live_notice(
+        &mut notices,
+        "pull",
+        "creation_policy",
+        pull.and_then(|pull| pull.creation_policy).is_some(),
+        repo.pull_request_creation_policy.as_deref(),
+    );
     let merge = pull.and_then(|pull| pull.merge.as_ref());
     push_live_notice(
         &mut notices,
@@ -1478,8 +1510,8 @@ mod tests {
     use super::*;
     use crate::config::{
         ActionsConfig, FeaturesConfig, MergeCommitMessage, MergeCommitTitle, MergeConfig,
-        PullRequestConfig, RefNameCondition, SelectedActionsConfig, SquashCommitTitle,
-        SquashConfig, Toggle, WorkflowPermission,
+        PullRequestConfig, PullRequestCreationPolicy, RefNameCondition, SelectedActionsConfig,
+        SquashCommitTitle, SquashConfig, Toggle, WorkflowPermission,
     };
     use serde_json::json;
 
@@ -1632,6 +1664,45 @@ mod tests {
         };
         let repo = Repo {
             merge_commit_title: Some("MERGE_MESSAGE".into()),
+            ..Default::default()
+        };
+        let (patch, changes) = settings_patch(&cfg, &repo);
+        assert!(patch.is_empty(), "unexpected patch: {patch:?}");
+        assert!(changes.is_empty());
+    }
+
+    #[test]
+    fn pull_request_availability_and_creation_policy_are_reconciled() {
+        let cfg = RepoConfig {
+            pull: Some(PullRequestConfig {
+                enable: Some(false),
+                creation_policy: Some(PullRequestCreationPolicy::CollaboratorsOnly),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let (patch, changes) = settings_patch(&cfg, &Repo::default());
+        assert_eq!(patch.get("has_pull_requests"), Some(&Value::Bool(false)));
+        assert_eq!(
+            patch.get("pull_request_creation_policy"),
+            Some(&Value::String("collaborators_only".into()))
+        );
+        assert_eq!(changes.len(), 2);
+    }
+
+    #[test]
+    fn matching_pull_request_policy_is_left_alone() {
+        let cfg = RepoConfig {
+            pull: Some(PullRequestConfig {
+                enable: Some(true),
+                creation_policy: Some(PullRequestCreationPolicy::All),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let repo = Repo {
+            has_pull_requests: Some(true),
+            pull_request_creation_policy: Some("all".into()),
             ..Default::default()
         };
         let (patch, changes) = settings_patch(&cfg, &repo);
@@ -1981,6 +2052,8 @@ mod tests {
             private: true,
             description: Some("live description".into()),
             has_wiki: Some(false),
+            has_pull_requests: Some(false),
+            pull_request_creation_policy: Some("collaborators_only".into()),
             allow_auto_merge: Some(true),
             ..Default::default()
         };
@@ -1998,6 +2071,8 @@ mod tests {
         assert!(fields.iter().any(|field| field == "visibility"));
         assert!(fields.iter().any(|field| field == "description"));
         assert!(fields.iter().any(|field| field == "features.wiki.enable"));
+        assert!(fields.iter().any(|field| field == "pull.enable"));
+        assert!(fields.iter().any(|field| field == "pull.creation_policy"));
         assert!(fields.iter().any(|field| field == "pull.auto_merge"));
     }
 

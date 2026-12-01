@@ -122,20 +122,31 @@ fn validate_repo(key: &str, repo: &RepoConfig) -> Result<()> {
         }
     }
     if let Some(pull) = &repo.pull {
-        // GitHub requires at least one merge method. Only reject an explicit
-        // "all disabled"; undeclared methods are left as they are.
         let methods = merge_methods(pull);
-        if methods.iter().all(|method| *method == Some(false)) {
-            bail!(
-                "repository `{name}`: at least one of `pull.merge.enable`, \
-                 `pull.squash.enable`, or `pull.rebase.enable` must be true"
-            );
-        }
-        if pull.auto_merge == Some(true) && methods.iter().all(|method| *method != Some(true)) {
-            bail!(
-                "repository `{name}`: `pull.auto_merge = true` requires `pull.merge.enable` or \
-                 `pull.squash.enable` to be true"
-            );
+        if pull.enable == Some(false) {
+            // Pull requests are off, so merge methods are irrelevant, but
+            // auto-merge still needs pull requests to exist.
+            if pull.auto_merge == Some(true) {
+                bail!(
+                    "repository `{name}`: `pull.auto_merge = true` requires pull requests to be \
+                     enabled"
+                );
+            }
+        } else {
+            // GitHub requires at least one merge method. Only reject an explicit
+            // "all disabled"; undeclared methods are left as they are.
+            if methods.iter().all(|method| *method == Some(false)) {
+                bail!(
+                    "repository `{name}`: at least one of `pull.merge.enable`, \
+                     `pull.squash.enable`, or `pull.rebase.enable` must be true"
+                );
+            }
+            if pull.auto_merge == Some(true) && methods.iter().all(|method| *method != Some(true)) {
+                bail!(
+                    "repository `{name}`: `pull.auto_merge = true` requires `pull.merge.enable` or \
+                     `pull.squash.enable` to be true"
+                );
+            }
         }
     }
     if let Some(actions) = &repo.actions
@@ -261,6 +272,10 @@ pub enum Visibility {
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PullRequestConfig {
+    /// Allow pull requests at all.
+    pub enable: Option<bool>,
+    /// Who may create pull requests. Defaults to `all`.
+    pub creation_policy: Option<PullRequestCreationPolicy>,
     /// Allow merge commits, and how they are titled and messaged.
     pub merge: Option<MergeConfig>,
     /// Allow squash merges, and how they are titled and messaged.
@@ -275,6 +290,33 @@ pub struct PullRequestConfig {
     pub update_branch: Option<bool>,
     /// Require contributors to sign off on web-based commits.
     pub web_commit_signoff_required: Option<bool>,
+}
+
+/// Who may create pull requests (`pull_request_creation_policy`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PullRequestCreationPolicy {
+    All,
+    CollaboratorsOnly,
+}
+
+impl PullRequestCreationPolicy {
+    /// The value GitHub expects in the REST API.
+    pub fn api_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::CollaboratorsOnly => "collaborators_only",
+        }
+    }
+
+    /// Parse the value GitHub returns in the REST API.
+    pub fn from_api_str(value: &str) -> Option<Self> {
+        match value {
+            "all" => Some(Self::All),
+            "collaborators_only" => Some(Self::CollaboratorsOnly),
+            _ => None,
+        }
+    }
 }
 
 /// Merge commit options.

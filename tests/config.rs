@@ -1,8 +1,8 @@
 //! Configuration parsing and validation tests.
 
 use nixit::config::{
-    AllowedActions, BypassActorType, Config, Enforcement, MergeCommitTitle, RulesetTarget,
-    SquashCommitTitle, Visibility,
+    AllowedActions, BypassActorType, Config, Enforcement, MergeCommitTitle,
+    PullRequestCreationPolicy, RulesetTarget, SquashCommitTitle, Visibility,
 };
 
 #[test]
@@ -79,6 +79,29 @@ fn rejects_auto_merge_without_a_merge_method() {
     )
     .unwrap_err();
     assert!(format!("{error:#}").contains("pull.auto_merge"), "{error}");
+}
+
+#[test]
+fn disabling_pull_requests_skips_the_merge_method_constraint() {
+    let config = Config::from_json(
+        r#"{"repos":{"x":{"pull":{"enable":false,"merge":{"enable":false},"squash":{"enable":false},"rebase":{"enable":false}}}}}"#,
+    )
+    .unwrap();
+    assert_eq!(config.repos["x"].pull.as_ref().unwrap().enable, Some(false));
+}
+
+#[test]
+fn rejects_auto_merge_when_pull_requests_are_disabled() {
+    let error = Config::from_json(r#"{"repos":{"x":{"pull":{"enable":false,"auto_merge":true}}}}"#)
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("pull.auto_merge"), "{error}");
+}
+
+#[test]
+fn rejects_invalid_pull_request_creation_policy() {
+    let error =
+        Config::from_json(r#"{"repos":{"x":{"pull":{"creation_policy":"nobody"}}}}"#).unwrap_err();
+    assert!(format!("{error:#}").contains("unknown variant"), "{error}");
 }
 
 #[test]
@@ -180,6 +203,11 @@ fn parses_a_config_with_every_supported_setting() {
     assert_eq!(repo.allow_forking, Some(false));
 
     let pull = repo.pull.as_ref().unwrap();
+    assert_eq!(pull.enable, Some(true));
+    assert_eq!(
+        pull.creation_policy,
+        Some(PullRequestCreationPolicy::CollaboratorsOnly)
+    );
     assert_eq!(pull.squash.as_ref().unwrap().enable, Some(true));
     assert_eq!(
         pull.merge.as_ref().unwrap().commit_title,

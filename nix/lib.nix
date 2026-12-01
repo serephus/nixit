@@ -66,6 +66,8 @@ let
   ];
 
   prKeys = [
+    "enable"
+    "creation_policy"
     "merge"
     "squash"
     "rebase"
@@ -73,6 +75,11 @@ let
     "delete_branch_on_merge"
     "update_branch"
     "web_commit_signoff_required"
+  ];
+
+  pullRequestCreationPolicies = [
+    "all"
+    "collaborators_only"
   ];
 
   # Merge and squash accept commit title/message; rebase has no such options.
@@ -369,16 +376,30 @@ let
         && mergeMethodOk "squash" mergeMethodKeys squashCommitTitles squashCommitMessages
         && mergeMethodOk "rebase" rebaseKeys [ ] [ ]
         && (
-          if all (method: method == false) mergeMethods then
-            throw "nixit: at least one of pull.merge.enable, pull.squash.enable, or pull.rebase.enable must be true"
+          if pull ? creation_policy then
+            checkEnum "pull.creation_policy" pullRequestCreationPolicies pull.creation_policy
           else
             true
         )
         && (
-          if (pull.auto_merge or false) && !(elem true mergeMethods) then
-            throw "nixit: pull.auto_merge = true requires pull.merge.enable or pull.squash.enable"
+          if (pull.enable or true) == false then
+            if pull.auto_merge or false then
+              throw "nixit: pull.auto_merge = true requires pull requests to be enabled"
+            else
+              true
           else
-            true
+            (
+              if all (method: method == false) mergeMethods then
+                throw "nixit: at least one of pull.merge.enable, pull.squash.enable, or pull.rebase.enable must be true"
+              else
+                true
+            )
+            && (
+              if (pull.auto_merge or false) && !(elem true mergeMethods) then
+                throw "nixit: pull.auto_merge = true requires pull.merge.enable or pull.squash.enable"
+              else
+                true
+            )
         )
       else
         true

@@ -40,6 +40,8 @@
 
       # --- Pull requests and merging --------------------------------------
       pull = {
+        enable = true; # allow pull requests at all
+        creation_policy = "all"; # all | collaborators_only
         merge = {
           enable = false; # allow merge commits
           commit_title = "pr_title"; # pr_title | merge_message
