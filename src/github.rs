@@ -30,6 +30,8 @@ pub struct Repo {
     pub has_wiki: Option<bool>,
     pub has_projects: Option<bool>,
     pub has_discussions: Option<bool>,
+    pub has_pull_requests: Option<bool>,
+    pub pull_request_creation_policy: Option<String>,
     pub allow_merge_commit: Option<bool>,
     pub allow_squash_merge: Option<bool>,
     pub allow_rebase_merge: Option<bool>,

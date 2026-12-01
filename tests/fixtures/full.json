@@ -17,6 +17,8 @@
       "is_archived": false,
       "allow_forking": false,
       "pull": {
+        "enable": true,
+        "creation_policy": "collaborators_only",
         "merge": {
           "enable": false,
           "commit_title": "pr_title",

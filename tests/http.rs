@@ -305,6 +305,8 @@ async fn export_reads_every_setting_from_github() {
             "has_issues": true,
             "has_projects": false,
             "has_discussions": true,
+            "has_pull_requests": true,
+            "pull_request_creation_policy": "collaborators_only",
             "allow_merge_commit": false,
             "allow_squash_merge": true,
             "allow_rebase_merge": false,
@@ -393,6 +395,11 @@ async fn export_reads_every_setting_from_github() {
     assert!(output.contains("repos = {"), "{output}");
     assert!(output.contains("nixit = {"), "{output}");
     assert!(output.contains(r#"description = "desc";"#), "{output}");
+    assert!(output.contains(r#"enable = true;"#), "{output}");
+    assert!(
+        output.contains(r#"creation_policy = "collaborators_only";"#),
+        "{output}"
+    );
     assert!(output.contains(r#"policy = "selected";"#), "{output}");
     assert!(output.contains(r#"patterns = ["#), "{output}");
     assert!(output.contains(r#""actions/*""#), "{output}");

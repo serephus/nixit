@@ -19,9 +19,9 @@ use serde_json::{Map, Value};
 use crate::config::{
     ActionsConfig, AllowedActions, BypassActor, BypassActorType, BypassMode, Enforcement,
     FeaturesConfig, MergeCommitMessage, MergeCommitTitle, MergeConfig, PullRequestConfig,
-    RefNameCondition, RepoConfig, Rule, RulesetConditions, RulesetConfig, RulesetTarget,
-    SelectedActionsConfig, SquashCommitMessage, SquashCommitTitle, SquashConfig, Toggle,
-    Visibility,
+    PullRequestCreationPolicy, RefNameCondition, RepoConfig, Rule, RulesetConditions,
+    RulesetConfig, RulesetTarget, SelectedActionsConfig, SquashCommitMessage, SquashCommitTitle,
+    SquashConfig, Toggle, Visibility,
 };
 use crate::github::{HttpApi, Repo, Ruleset};
 
@@ -84,6 +84,11 @@ fn base_config(owner: &str, repo: &Repo) -> RepoConfig {
         // it out for private ones to keep the output re-appliable.
         allow_forking: (!repo.private).then(|| repo.allow_forking.unwrap_or(true)),
         pull: Some(PullRequestConfig {
+            enable: Some(repo.has_pull_requests.unwrap_or(true)),
+            creation_policy: repo
+                .pull_request_creation_policy
+                .as_deref()
+                .and_then(PullRequestCreationPolicy::from_api_str),
             merge: Some(MergeConfig {
                 enable: Some(repo.allow_merge_commit.unwrap_or(true)),
                 commit_title: repo
@@ -355,6 +360,8 @@ mod tests {
             has_wiki: Some(false),
             has_projects: Some(false),
             has_discussions: Some(true),
+            has_pull_requests: Some(true),
+            pull_request_creation_policy: Some("collaborators_only".into()),
             allow_merge_commit: Some(false),
             allow_squash_merge: Some(true),
             allow_rebase_merge: Some(false),
@@ -391,6 +398,11 @@ mod tests {
         assert_eq!(features.discussions.unwrap().enable, Some(true));
 
         let pull = config.pull.unwrap();
+        assert_eq!(pull.enable, Some(true));
+        assert_eq!(
+            pull.creation_policy,
+            Some(PullRequestCreationPolicy::CollaboratorsOnly)
+        );
         assert_eq!(pull.merge.as_ref().unwrap().enable, Some(false));
         assert_eq!(
             pull.merge.as_ref().unwrap().commit_title,
