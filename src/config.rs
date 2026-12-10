@@ -1,7 +1,10 @@
 //! Repository configuration parsed from a flake's `githubRepositories` output.
 //!
-//! Every setting is optional: a missing field means "leave it alone". This is
-//! what makes `nixit` a reconciler rather than a full-state overwriter.
+//! Every setting is optional: by default a missing field is replaced with
+//! GitHub's default and undeclared live state is removed. Passing
+//! `--declared-only` opts into partial reconciliation instead: missing fields
+//! mean "leave it alone". `visibility` is the exception: it must be declared in
+//! the default mode so a repository can never accidentally become public.
 //!
 //! The schema is grouped so that related options sit together and features use
 //! the idiomatic Nix `<feature>.enable` shape.
@@ -574,9 +577,10 @@ pub const RULE_TYPES: &[&str] = &[
 
 /// A repository ruleset.
 ///
-/// A declared ruleset is authoritative for the fields it sets: `rules` and
-/// `bypass_actors` replace the live lists when declared, while undeclared
-/// top-level fields and rulesets are left alone on GitHub.
+/// By default the declared ruleset is the complete desired state: undeclared
+/// fields default and undeclared rulesets are deleted. With `--declared-only`,
+/// `rules` and `bypass_actors` replace the live lists when declared, while
+/// undeclared top-level fields and rulesets are left alone on GitHub.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RulesetConfig {

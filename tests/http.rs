@@ -219,6 +219,7 @@ async fn sync_repo_continues_after_a_failure() {
             topics: Some(vec!["rust".to_string()]),
             actions: None,
             rulesets: Vec::new(),
+            ruleset_deletions: Vec::new(),
             changes: Vec::new(),
             notices: Vec::new(),
         };
@@ -279,6 +280,7 @@ async fn sync_repo_creates_and_updates_rulesets() {
                     changes: Vec::new(),
                 },
             ],
+            ruleset_deletions: Vec::new(),
             changes: Vec::new(),
             notices: Vec::new(),
         };
@@ -287,6 +289,104 @@ async fn sync_repo_creates_and_updates_rulesets() {
     .await;
 
     assert!(failures.is_empty(), "unexpected failures: {failures:?}");
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn sync_repo_deletes_undeclared_rulesets() {
+    let server = MockServer::start().await;
+    Mock::given(method("DELETE"))
+        .and(path("/repos/me/nixit/rulesets/7"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let uri = server.uri();
+    let failures = blocking(move || {
+        let api = HttpApi::new("secret", uri).unwrap();
+        let plan = nixit::plan::RepoPlan {
+            key: "nixit".to_string(),
+            owner: "me".to_string(),
+            repo: "nixit".to_string(),
+            exists: true,
+            create_spec: None,
+            settings: None,
+            topics: None,
+            actions: None,
+            rulesets: Vec::new(),
+            ruleset_deletions: vec![nixit::plan::RulesetDeletion {
+                name: "old".to_string(),
+                id: 7,
+            }],
+            changes: Vec::new(),
+            notices: Vec::new(),
+        };
+        nixit::apply::sync_repo(&api, &plan)
+    })
+    .await;
+
+    assert!(failures.is_empty(), "unexpected failures: {failures:?}");
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn authoritative_plan_deletes_undeclared_rulesets_and_clears_topics() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/me/nixit"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "nixit",
+            "private": false,
+            "topics": ["live"]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/me/nixit/actions/permissions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "enabled": true,
+            "allowed_actions": "all"
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/me/nixit/actions/permissions/workflow"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "default_workflow_permissions": "read",
+            "can_approve_pull_request_reviews": false
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/me/nixit/rulesets"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            { "id": 7, "name": "old" }
+        ])))
+        .mount(&server)
+        .await;
+
+    let uri = server.uri();
+    let plan = blocking(move || {
+        let api = HttpApi::new("secret", uri).unwrap();
+        let config = nixit::config::Config::from_json(
+            r#"{"repos":{"nixit":{"owner":"me","visibility":"public"}}}"#,
+        )
+        .unwrap();
+        let mut plans = nixit::plan::build_plan(&api, &config, false, true).unwrap();
+        plans.remove(0)
+    })
+    .await;
+
+    assert_eq!(plan.topics, Some(Vec::new()));
+    assert_eq!(plan.ruleset_deletions.len(), 1);
+    assert_eq!(plan.ruleset_deletions[0].name, "old");
+    assert_eq!(plan.ruleset_deletions[0].id, 7);
+    assert!(
+        plan.changes
+            .iter()
+            .any(|change| change.scope == "rulesets" && change.field == "old")
+    );
     server.verify().await;
 }
 

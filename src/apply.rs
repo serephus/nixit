@@ -80,6 +80,14 @@ pub fn sync_repo(api: &HttpApi, plan: &RepoPlan) -> Vec<Failure> {
         }
     }
 
+    for deletion in &plan.ruleset_deletions {
+        record(
+            &mut failures,
+            &format!("delete ruleset `{}`", deletion.name),
+            api.delete_ruleset(owner, repo, deletion.id),
+        );
+    }
+
     failures
 }
 

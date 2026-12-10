@@ -39,7 +39,14 @@ struct Cli {
     #[arg(short = 'n', long)]
     dry_run: bool,
 
-    /// Also report live settings that the configuration does not manage.
+    /// Only enforce settings present in the configuration; leave undeclared
+    /// live state untouched. Without this flag, the configuration is treated as
+    /// the complete desired state and undeclared live state is removed.
+    #[arg(long)]
+    declared_only: bool,
+
+    /// In declared-only mode, also report live settings that the configuration
+    /// does not manage.
     #[arg(short = 'v', long)]
     verbose: bool,
 
@@ -73,7 +80,8 @@ fn execute(cli: Cli) -> Result<()> {
     }
 
     let config = resolve_config(&cli)?;
-    let plans = plan::build_plan(&api, &config, cli.verbose)?;
+    let authoritative = !cli.declared_only;
+    let plans = plan::build_plan(&api, &config, cli.verbose, authoritative)?;
     if cli.dry_run {
         display::print_plan(&plans, cli.verbose);
         return Ok(());
@@ -99,7 +107,14 @@ fn execute(cli: Cli) -> Result<()> {
         let plan = if plan.exists {
             plan
         } else {
-            match create_repository(&api, &config, plan, login.as_deref(), cli.verbose) {
+            match create_repository(
+                &api,
+                &config,
+                plan,
+                login.as_deref(),
+                cli.verbose,
+                authoritative,
+            ) {
                 Ok(fresh) => {
                     if !cli.quiet {
                         println!("{} {target}", "created:".green());
@@ -154,6 +169,7 @@ fn create_repository(
     plan: &RepoPlan,
     login: Option<&str>,
     verbose: bool,
+    authoritative: bool,
 ) -> std::result::Result<RepoPlan, apply::Failure> {
     let login = login.expect("the login is fetched when a repository is missing");
     if plan.owner != login {
@@ -180,6 +196,7 @@ fn create_repository(
         &plan.key,
         &config.repos[&plan.key],
         verbose,
+        authoritative,
     )
     .map_err(|error| apply::Failure {
         operation: "read created repository".to_string(),
@@ -294,6 +311,16 @@ mod tests {
     fn parses_verbose() {
         assert!(Cli::try_parse_from(["nixit", "--verbose"]).unwrap().verbose);
         assert!(Cli::try_parse_from(["nixit", "-v"]).unwrap().verbose);
+    }
+
+    #[test]
+    fn declared_only_is_opt_in() {
+        assert!(!Cli::try_parse_from(["nixit"]).unwrap().declared_only);
+        assert!(
+            Cli::try_parse_from(["nixit", "--declared-only"])
+                .unwrap()
+                .declared_only
+        );
     }
 
     #[test]
