@@ -36,9 +36,13 @@ githubRepositories.myrepo = nixit.lib.githubRepository {
 Then, with `$GITHUB_TOKEN` exported:
 
 ```console
-$ nix run github:serephus/nixit -- --dry-run --flake .#myrepo  # preview
-$ nix run github:serephus/nixit -- --flake .#myrepo            # apply
+$ nix run github:serephus/nixit -- --declared-only --dry-run --flake .#myrepo  # preview
+$ nix run github:serephus/nixit -- --declared-only --flake .#myrepo            # apply
 ```
+
+This example is intentionally partial, so it uses `--declared-only`. Once the
+configuration describes the whole repository, drop the flag to let `nixit` reset
+everything else to defaults.
 
 ## Using it from another flake
 
@@ -60,6 +64,9 @@ $ nix run github:serephus/nixit -- --flake .#myrepo            # apply
 `githubRepositories.<name>`. It fails evaluation on unknown options or invalid
 enum values.
 
+The flake example above is partial; use `--declared-only` for it or extend it to
+describe the whole repository.
+
 A complete, runnable downstream flake lives in
 [`examples/flake.nix`](examples/flake.nix); [`examples/repos.nix`](examples/repos.nix)
 shows every option.
@@ -67,21 +74,22 @@ shows every option.
 ## CLI
 
 ```text
-nixit [--token <TOKEN>] --flake <REF> [-n|--dry-run] [--authoritative] [-v|--verbose] [-q]
+nixit [--token <TOKEN>] --flake <REF> [-n|--dry-run] [--declared-only] [-v|--verbose] [-q]
 nixit [--token <TOKEN>] --export (--repo <OWNER/NAME>... | --flake <REF>)
 ```
 
 `nixit` creates missing repositories (empty) and reconciles every setting.
 Settings that need a branch are skipped while the repository is empty.
 `--dry-run` (`-n`) prints the planned changes without touching GitHub.
-`--verbose` (`-v`) also reports live state that the configuration does not
-manage (prefixed with `!`); it is left unchanged. Without `--verbose` that state
-is not shown.
 
-By default only declared settings are enforced. `--authoritative` treats the
-configuration as the complete desired state instead: absent options reset to
-GitHub's defaults and undeclared live state is removed. See
-[Authoritative mode](#authoritative-mode).
+By default `nixit` treats the configuration as the complete desired state:
+absent options reset to GitHub's defaults and undeclared live state is removed.
+`--declared-only` opts into partial reconciliation instead, enforcing only the
+settings you declare. See [Reconciliation modes](#reconciliation-modes).
+
+In declared-only mode, `--verbose` (`-v`) also reports live state that the
+configuration does not manage (prefixed with `!`); it is left unchanged.
+Without `--verbose` that state is not shown.
 
 The flake is given with `--flake <REF>`, e.g. `.#myrepo` (one repository) or `.#`
 (every repository in `githubRepositories`). `--export` switches to read-only
@@ -123,7 +131,7 @@ and rulesets) for both public and private repositories.
 The inverse of syncing is **`--export`**: instead of applying declared settings,
 it reads every setting `nixit` manages from GitHub and prints a Nix attribute
 set shaped like [`examples/repos.nix`](examples/repos.nix). It never writes to
-GitHub.
+GitHub, and the reconciliation mode has no effect on it.
 
 Point it at one or more repositories directly with a repeatable `--repo`:
 
@@ -146,27 +154,25 @@ The output is a complete snapshot, so it can be applied unchanged after being
 pasted into a flake. Values GitHub does not return fall back to the same
 defaults the reconciler assumes.
 
-## Authoritative mode
+## Reconciliation modes
 
-By default `nixit` only enforces what a repository declares, so partial
-configuration is safe. **`--authoritative`** makes the configuration the source
-of truth for the whole repository: anything not declared is reset to GitHub's
-defaults or removed. It cannot be combined with `--export`.
-
-Preview it first:
+By default the configuration is the source of truth for the whole repository:
+anything not declared is reset to GitHub's defaults or removed. Preview it
+first:
 
 ```console
-$ nixit --authoritative --dry-run --flake .#myrepo
-$ nixit --authoritative --flake .#myrepo
+$ nixit --dry-run --flake .#myrepo
+$ nixit --flake .#myrepo
 ```
 
-> **Warning:** `visibility` defaults to `public`, so a private repository whose
-> configuration omits `visibility` will be made public in this mode.
+> **Note:** `visibility` must be declared in this mode. `nixit` refuses to
+> infer it, because defaulting to public could expose a private repository.
+> Pass `--declared-only` if you want to leave it untouched.
 
 In this mode:
 
-- `description` and `homepage` reset to empty, `topics` reset to none, and
-  `visibility` defaults to `public`.
+- `visibility` must be declared (`public` or `private`); it is never inferred.
+- `description` and `homepage` reset to empty, and `topics` reset to none.
 - `features` default to wiki/issues/projects on and discussions off; the
   remaining repository flags (`is_template`, `is_archived`, `allow_forking`)
   reset to their defaults.
@@ -184,15 +190,29 @@ In this mode:
   empty lists. Push rulesets do not get invented conditions.
 
 `nixit` still never deletes the repository itself; `name` and `owner` remain
-identity, not settings. The `--verbose` notices about unmanaged state do not
-apply in authoritative mode because nothing is considered unmanaged.
+identity, not settings. Nothing is considered unmanaged in the default mode, so
+the `--verbose` notices do not apply.
+
+### Declared-only mode
+
+`--declared-only` opts into partial reconciliation instead: only settings
+present in the configuration are enforced, and absent options together with
+undeclared live state are left alone. This is useful for adopting `nixit`
+incrementally or when several people manage the repository.
+
+```console
+$ nixit --declared-only --dry-run --flake .#myrepo
+$ nixit --declared-only --flake .#myrepo
+```
+
+In this mode `--verbose` reports the live settings that are left alone.
 
 ## Configuration
 
-Every option is optional. **An absent option means "leave it alone"; `nixit`
-only enforces what you declare.** This is what makes partial configuration safe.
-With [`--authoritative`](#authoritative-mode), an absent option instead resets
-to GitHub's default and undeclared live state is removed.
+Every option is optional. By default, an absent option resets to GitHub's
+default and undeclared live state is removed. With
+[declared-only mode](#declared-only-mode), an absent option instead means
+"leave it alone"; `nixit` only enforces what you declare.
 
 | Group | Options |
 | --- | --- |

@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value};
 
 use crate::config::{
@@ -82,7 +82,7 @@ pub struct RulesetPlan {
     pub changes: Vec<Change>,
 }
 
-/// A ruleset that authoritative mode will remove.
+/// A ruleset that the default reconciliation mode will remove.
 #[derive(Debug, Clone)]
 pub struct RulesetDeletion {
     pub name: String,
@@ -102,7 +102,7 @@ pub struct RepoPlan {
     pub topics: Option<Vec<String>>,
     pub actions: Option<ActionsPlan>,
     pub rulesets: Vec<RulesetPlan>,
-    /// Rulesets that are not declared and must be deleted in authoritative mode.
+    /// Rulesets that are not declared and must be deleted in the default mode.
     pub ruleset_deletions: Vec<RulesetDeletion>,
     pub changes: Vec<Change>,
     /// Differences in live state that the configuration does not manage.
@@ -164,11 +164,19 @@ pub fn plan_repo(
     authoritative: bool,
 ) -> Result<RepoPlan> {
     let name = repo_name(key, cfg);
+    // Never infer visibility: flipping a private repository to GitHub's public
+    // default is the one destructive default that is easy to miss.
+    if authoritative && cfg.visibility.is_none() {
+        bail!(
+            "repository `{key}`: `visibility` must be declared in the default reconciliation \
+             mode; add it or pass `--declared-only`"
+        );
+    }
     let current = api.get_repo(owner, name)?;
     let exists = current.is_some();
     let repo = current.unwrap_or_default();
 
-    // Authoritative mode completes the configuration with defaults, so the
+    // The default mode completes the configuration with defaults, so the
     // same reconciliation code can enforce every setting.
     let completed;
     let cfg = if authoritative {
@@ -179,7 +187,8 @@ pub fn plan_repo(
     };
 
     // Actions state is needed when the configuration declares actions settings
-    // and, in verbose or authoritative mode, to report or reconcile live values.
+    // and, in verbose mode, to report live values. The default mode always
+    // completes actions settings, so it always reads them.
     // GitHub answers `409 Conflict` for `selected-actions` when the repository
     // policy is not `selected`, so only ask for it when relevant.
     let (perms, wf, sel) = if exists && (cfg.actions.is_some() || verbose) {
@@ -269,7 +278,7 @@ pub fn plan_repo(
 
 /// Fill in GitHub's defaults for every setting the configuration leaves out.
 ///
-/// Authoritative mode feeds the result through the normal reconciler, so absent
+/// The default mode feeds the result through the normal reconciler, so absent
 /// options are enforced with GitHub's defaults instead of being treated as
 /// "leave it alone".
 fn complete_repo_config(cfg: &RepoConfig) -> RepoConfig {
@@ -1114,7 +1123,7 @@ fn plan_rulesets(
         .rulesets
         .as_ref()
         .is_some_and(|rulesets| !rulesets.is_empty());
-    // In authoritative mode an empty repository ruleset list means "delete
+    // In the default mode an empty repository ruleset list means "delete
     // every live ruleset", so the list is needed even when nothing is declared.
     let existing = if exists && (declares_rulesets || verbose || authoritative) {
         if declares_rulesets {
@@ -2462,6 +2471,14 @@ mod tests {
             ]),
         };
         assert!(plan_ruleset("main", "main", &cfg, Some(&current)).is_none());
+    }
+
+    #[test]
+    fn default_mode_requires_visibility() {
+        let api = HttpApi::new("token", "http://localhost").unwrap();
+        let error = plan_repo(&api, "me", "repo", &RepoConfig::default(), false, true)
+            .expect_err("visibility must be required");
+        assert!(error.to_string().contains("visibility"), "{error}");
     }
 
     #[test]

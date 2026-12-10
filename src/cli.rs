@@ -39,13 +39,14 @@ struct Cli {
     #[arg(short = 'n', long)]
     dry_run: bool,
 
-    /// Treat the configuration as the authoritative desired state. Absent
-    /// options are reset to GitHub's defaults, and undeclared topics, rulesets,
-    /// rules, bypass actors, and selected-action patterns are removed.
+    /// Only enforce settings present in the configuration; leave undeclared
+    /// live state untouched. Without this flag, the configuration is treated as
+    /// the complete desired state and undeclared live state is removed.
     #[arg(long)]
-    authoritative: bool,
+    declared_only: bool,
 
-    /// Also report live settings that the configuration does not manage.
+    /// In declared-only mode, also report live settings that the configuration
+    /// does not manage.
     #[arg(short = 'v', long)]
     verbose: bool,
 
@@ -73,16 +74,14 @@ fn execute(cli: Cli) -> Result<()> {
     let api = HttpApi::new(token, base)?;
 
     if cli.export {
-        if cli.authoritative {
-            bail!("`--authoritative` cannot be combined with `--export`");
-        }
         let targets = export_targets(&api, &cli)?;
         print!("{}", export::export(&api, &targets)?);
         return Ok(());
     }
 
     let config = resolve_config(&cli)?;
-    let plans = plan::build_plan(&api, &config, cli.verbose, cli.authoritative)?;
+    let authoritative = !cli.declared_only;
+    let plans = plan::build_plan(&api, &config, cli.verbose, authoritative)?;
     if cli.dry_run {
         display::print_plan(&plans, cli.verbose);
         return Ok(());
@@ -114,7 +113,7 @@ fn execute(cli: Cli) -> Result<()> {
                 plan,
                 login.as_deref(),
                 cli.verbose,
-                cli.authoritative,
+                authoritative,
             ) {
                 Ok(fresh) => {
                     if !cli.quiet {
@@ -315,21 +314,13 @@ mod tests {
     }
 
     #[test]
-    fn parses_authoritative() {
+    fn declared_only_is_opt_in() {
+        assert!(!Cli::try_parse_from(["nixit"]).unwrap().declared_only);
         assert!(
-            Cli::try_parse_from(["nixit", "--authoritative"])
+            Cli::try_parse_from(["nixit", "--declared-only"])
                 .unwrap()
-                .authoritative
+                .declared_only
         );
-    }
-
-    #[test]
-    fn authoritative_is_rejected_with_export() {
-        let cli =
-            Cli::try_parse_from(["nixit", "--export", "--authoritative", "--token", "secret"])
-                .unwrap();
-        let error = execute(cli).unwrap_err();
-        assert!(error.to_string().contains("cannot be combined"), "{error}");
     }
 
     #[test]

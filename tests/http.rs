@@ -369,8 +369,10 @@ async fn authoritative_plan_deletes_undeclared_rulesets_and_clears_topics() {
     let uri = server.uri();
     let plan = blocking(move || {
         let api = HttpApi::new("secret", uri).unwrap();
-        let config =
-            nixit::config::Config::from_json(r#"{"repos":{"nixit":{"owner":"me"}}}"#).unwrap();
+        let config = nixit::config::Config::from_json(
+            r#"{"repos":{"nixit":{"owner":"me","visibility":"public"}}}"#,
+        )
+        .unwrap();
         let mut plans = nixit::plan::build_plan(&api, &config, false, true).unwrap();
         plans.remove(0)
     })
