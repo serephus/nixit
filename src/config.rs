@@ -1,7 +1,9 @@
 //! Repository configuration parsed from a flake's `githubRepositories` output.
 //!
 //! Every setting is optional: a missing field means "leave it alone". This is
-//! what makes `nixit` a reconciler rather than a full-state overwriter.
+//! what makes `nixit` a reconciler rather than a full-state overwriter. Passing
+//! `--authoritative` opts into full-state behaviour instead: missing fields are
+//! replaced with GitHub's defaults and undeclared live state is removed.
 //!
 //! The schema is grouped so that related options sit together and features use
 //! the idiomatic Nix `<feature>.enable` shape.
@@ -576,7 +578,9 @@ pub const RULE_TYPES: &[&str] = &[
 ///
 /// A declared ruleset is authoritative for the fields it sets: `rules` and
 /// `bypass_actors` replace the live lists when declared, while undeclared
-/// top-level fields and rulesets are left alone on GitHub.
+/// top-level fields and rulesets are left alone on GitHub. With
+/// `--authoritative`, undeclared fields default and undeclared rulesets are
+/// deleted instead.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RulesetConfig {

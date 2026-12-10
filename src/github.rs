@@ -253,6 +253,15 @@ impl HttpApi {
             .send_empty()
     }
 
+    /// Delete a ruleset.
+    pub fn delete_ruleset(&self, owner: &str, repo: &str, id: u64) -> Result<()> {
+        self.request(
+            Method::DELETE,
+            &format!("/repos/{owner}/{repo}/rulesets/{id}"),
+        )
+        .send_empty()
+    }
+
     // --- Actions ---------------------------------------------------------
 
     pub fn get_actions_permissions(

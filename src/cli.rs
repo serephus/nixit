@@ -39,6 +39,12 @@ struct Cli {
     #[arg(short = 'n', long)]
     dry_run: bool,
 
+    /// Treat the configuration as the authoritative desired state. Absent
+    /// options are reset to GitHub's defaults, and undeclared topics, rulesets,
+    /// rules, bypass actors, and selected-action patterns are removed.
+    #[arg(long)]
+    authoritative: bool,
+
     /// Also report live settings that the configuration does not manage.
     #[arg(short = 'v', long)]
     verbose: bool,
@@ -67,13 +73,16 @@ fn execute(cli: Cli) -> Result<()> {
     let api = HttpApi::new(token, base)?;
 
     if cli.export {
+        if cli.authoritative {
+            bail!("`--authoritative` cannot be combined with `--export`");
+        }
         let targets = export_targets(&api, &cli)?;
         print!("{}", export::export(&api, &targets)?);
         return Ok(());
     }
 
     let config = resolve_config(&cli)?;
-    let plans = plan::build_plan(&api, &config, cli.verbose)?;
+    let plans = plan::build_plan(&api, &config, cli.verbose, cli.authoritative)?;
     if cli.dry_run {
         display::print_plan(&plans, cli.verbose);
         return Ok(());
@@ -99,7 +108,14 @@ fn execute(cli: Cli) -> Result<()> {
         let plan = if plan.exists {
             plan
         } else {
-            match create_repository(&api, &config, plan, login.as_deref(), cli.verbose) {
+            match create_repository(
+                &api,
+                &config,
+                plan,
+                login.as_deref(),
+                cli.verbose,
+                cli.authoritative,
+            ) {
                 Ok(fresh) => {
                     if !cli.quiet {
                         println!("{} {target}", "created:".green());
@@ -154,6 +170,7 @@ fn create_repository(
     plan: &RepoPlan,
     login: Option<&str>,
     verbose: bool,
+    authoritative: bool,
 ) -> std::result::Result<RepoPlan, apply::Failure> {
     let login = login.expect("the login is fetched when a repository is missing");
     if plan.owner != login {
@@ -180,6 +197,7 @@ fn create_repository(
         &plan.key,
         &config.repos[&plan.key],
         verbose,
+        authoritative,
     )
     .map_err(|error| apply::Failure {
         operation: "read created repository".to_string(),
@@ -294,6 +312,24 @@ mod tests {
     fn parses_verbose() {
         assert!(Cli::try_parse_from(["nixit", "--verbose"]).unwrap().verbose);
         assert!(Cli::try_parse_from(["nixit", "-v"]).unwrap().verbose);
+    }
+
+    #[test]
+    fn parses_authoritative() {
+        assert!(
+            Cli::try_parse_from(["nixit", "--authoritative"])
+                .unwrap()
+                .authoritative
+        );
+    }
+
+    #[test]
+    fn authoritative_is_rejected_with_export() {
+        let cli =
+            Cli::try_parse_from(["nixit", "--export", "--authoritative", "--token", "secret"])
+                .unwrap();
+        let error = execute(cli).unwrap_err();
+        assert!(error.to_string().contains("cannot be combined"), "{error}");
     }
 
     #[test]

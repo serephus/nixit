@@ -67,7 +67,7 @@ shows every option.
 ## CLI
 
 ```text
-nixit [--token <TOKEN>] --flake <REF> [-n|--dry-run] [-v|--verbose] [-q]
+nixit [--token <TOKEN>] --flake <REF> [-n|--dry-run] [--authoritative] [-v|--verbose] [-q]
 nixit [--token <TOKEN>] --export (--repo <OWNER/NAME>... | --flake <REF>)
 ```
 
@@ -77,6 +77,11 @@ Settings that need a branch are skipped while the repository is empty.
 `--verbose` (`-v`) also reports live state that the configuration does not
 manage (prefixed with `!`); it is left unchanged. Without `--verbose` that state
 is not shown.
+
+By default only declared settings are enforced. `--authoritative` treats the
+configuration as the complete desired state instead: absent options reset to
+GitHub's defaults and undeclared live state is removed. See
+[Authoritative mode](#authoritative-mode).
 
 The flake is given with `--flake <REF>`, e.g. `.#myrepo` (one repository) or `.#`
 (every repository in `githubRepositories`). `--export` switches to read-only
@@ -141,10 +146,53 @@ The output is a complete snapshot, so it can be applied unchanged after being
 pasted into a flake. Values GitHub does not return fall back to the same
 defaults the reconciler assumes.
 
+## Authoritative mode
+
+By default `nixit` only enforces what a repository declares, so partial
+configuration is safe. **`--authoritative`** makes the configuration the source
+of truth for the whole repository: anything not declared is reset to GitHub's
+defaults or removed. It cannot be combined with `--export`.
+
+Preview it first:
+
+```console
+$ nixit --authoritative --dry-run --flake .#myrepo
+$ nixit --authoritative --flake .#myrepo
+```
+
+> **Warning:** `visibility` defaults to `public`, so a private repository whose
+> configuration omits `visibility` will be made public in this mode.
+
+In this mode:
+
+- `description` and `homepage` reset to empty, `topics` reset to none, and
+  `visibility` defaults to `public`.
+- `features` default to wiki/issues/projects on and discussions off; the
+  remaining repository flags (`is_template`, `is_archived`, `allow_forking`)
+  reset to their defaults.
+- Pull requests are enabled, all three merge methods are enabled, auto-merge,
+  branch deletion, branch updates, and signoff requirements are off, and commit
+  text uses GitHub's defaults (`MERGE_MESSAGE` / `PR_TITLE` for merge commits,
+  `COMMIT_OR_PR_TITLE` / `COMMIT_MESSAGES` for squash merges).
+- Actions are enabled with policy `all`, token permissions `read`, and PR
+  approval off. When the policy is `selected`, the allow-list defaults to
+  GitHub-owned actions only with no custom patterns.
+- Every live repository ruleset that is not declared is **deleted**. Within a
+  declared ruleset, `target` defaults to `branch`, `enforcement` to `active`,
+  conditions to `~DEFAULT_BRANCH` for branch rulesets (or `~ALL` for tag
+  rulesets) with an empty exclude list, and `rules` and `bypass_actors` to
+  empty lists. Push rulesets do not get invented conditions.
+
+`nixit` still never deletes the repository itself; `name` and `owner` remain
+identity, not settings. The `--verbose` notices about unmanaged state do not
+apply in authoritative mode because nothing is considered unmanaged.
+
 ## Configuration
 
 Every option is optional. **An absent option means "leave it alone"; `nixit`
 only enforces what you declare.** This is what makes partial configuration safe.
+With [`--authoritative`](#authoritative-mode), an absent option instead resets
+to GitHub's default and undeclared live state is removed.
 
 | Group | Options |
 | --- | --- |

@@ -7,8 +7,11 @@ use anyhow::{Context, Result};
 use serde_json::{Map, Value};
 
 use crate::config::{
-    ActionsConfig, AllowedActions, BypassActor, BypassMode, Config, Enforcement, RepoConfig, Rule,
-    RulesetConditions, RulesetConfig, RulesetTarget, Visibility, WorkflowPermission,
+    ActionsConfig, AllowedActions, BypassActor, BypassMode, Config, Enforcement, FeaturesConfig,
+    MergeCommitMessage, MergeCommitTitle, MergeConfig, PullRequestConfig,
+    PullRequestCreationPolicy, RefNameCondition, RepoConfig, Rule, RulesetConditions,
+    RulesetConfig, RulesetTarget, SelectedActionsConfig, SquashCommitMessage, SquashCommitTitle,
+    SquashConfig, Toggle, Visibility, WorkflowPermission,
 };
 use crate::github::{
     ActionsPermissions, CreateRepo, HttpApi, Repo, Ruleset, RulesetSummary, SelectedActions,
@@ -79,6 +82,13 @@ pub struct RulesetPlan {
     pub changes: Vec<Change>,
 }
 
+/// A ruleset that authoritative mode will remove.
+#[derive(Debug, Clone)]
+pub struct RulesetDeletion {
+    pub name: String,
+    pub id: u64,
+}
+
 /// Everything to reconcile for one repository.
 #[derive(Debug, Clone)]
 pub struct RepoPlan {
@@ -92,6 +102,8 @@ pub struct RepoPlan {
     pub topics: Option<Vec<String>>,
     pub actions: Option<ActionsPlan>,
     pub rulesets: Vec<RulesetPlan>,
+    /// Rulesets that are not declared and must be deleted in authoritative mode.
+    pub ruleset_deletions: Vec<RulesetDeletion>,
     pub changes: Vec<Change>,
     /// Differences in live state that the configuration does not manage.
     pub notices: Vec<Notice>,
@@ -110,8 +122,14 @@ impl RepoPlan {
 /// Build a plan for every repository in the configuration.
 ///
 /// A repository's owner comes from its own `owner` field, falling back to the
-/// authenticated user.
-pub fn build_plan(api: &HttpApi, config: &Config, verbose: bool) -> Result<Vec<RepoPlan>> {
+/// authenticated user. With `authoritative`, the configuration is treated as the
+/// complete desired state instead of a set of overrides.
+pub fn build_plan(
+    api: &HttpApi,
+    config: &Config,
+    verbose: bool,
+    authoritative: bool,
+) -> Result<Vec<RepoPlan>> {
     // The authenticated user is only needed for repositories without an owner.
     let login = if config.repos.values().any(|cfg| cfg.owner.is_none()) {
         Some(api.login()?)
@@ -126,7 +144,7 @@ pub fn build_plan(api: &HttpApi, config: &Config, verbose: bool) -> Result<Vec<R
             .clone()
             .or_else(|| login.clone())
             .with_context(|| format!("no owner for repository `{key}`"))?;
-        plans.push(plan_repo(api, &owner, key, cfg, verbose)?);
+        plans.push(plan_repo(api, &owner, key, cfg, verbose, authoritative)?);
     }
     Ok(plans)
 }
@@ -134,21 +152,34 @@ pub fn build_plan(api: &HttpApi, config: &Config, verbose: bool) -> Result<Vec<R
 /// Build a plan for a single repository.
 ///
 /// `key` is the configuration attribute key; the GitHub repository name is
-/// `cfg.name` when set, otherwise `key`.
+/// `cfg.name` when set, otherwise `key`. With `authoritative`, absent settings
+/// resolve to GitHub's defaults and undeclared live state is scheduled for
+/// removal.
 pub fn plan_repo(
     api: &HttpApi,
     owner: &str,
     key: &str,
     cfg: &RepoConfig,
     verbose: bool,
+    authoritative: bool,
 ) -> Result<RepoPlan> {
     let name = repo_name(key, cfg);
     let current = api.get_repo(owner, name)?;
     let exists = current.is_some();
     let repo = current.unwrap_or_default();
 
+    // Authoritative mode completes the configuration with defaults, so the
+    // same reconciliation code can enforce every setting.
+    let completed;
+    let cfg = if authoritative {
+        completed = complete_repo_config(cfg);
+        &completed
+    } else {
+        cfg
+    };
+
     // Actions state is needed when the configuration declares actions settings
-    // and, in verbose mode, to report live allow-lists that are left alone.
+    // and, in verbose or authoritative mode, to report or reconcile live values.
     // GitHub answers `409 Conflict` for `selected-actions` when the repository
     // policy is not `selected`, so only ask for it when relevant.
     let (perms, wf, sel) = if exists && (cfg.actions.is_some() || verbose) {
@@ -184,7 +215,7 @@ pub fn plan_repo(
     };
 
     let mut notices = Vec::new();
-    if verbose && exists {
+    if verbose && exists && !authoritative {
         notices.extend(settings_notices(cfg, &repo));
         if let Some(notice) = topics_notice(cfg, &repo.topics) {
             notices.push(notice);
@@ -200,9 +231,18 @@ pub fn plan_repo(
         changes.extend(a.changes.iter().cloned());
     }
 
-    let (rule_plans, ruleset_notices) = plan_rulesets(api, owner, name, exists, cfg, verbose)?;
+    let (rule_plans, ruleset_deletions, ruleset_notices) =
+        plan_rulesets(api, owner, name, exists, cfg, verbose, authoritative)?;
     for ruleset in &rule_plans {
         changes.extend(ruleset.changes.iter().cloned());
+    }
+    for deletion in &ruleset_deletions {
+        changes.push(Change::new(
+            "rulesets",
+            &deletion.name,
+            Some("present".to_string()),
+            "delete",
+        ));
     }
     notices.extend(ruleset_notices);
 
@@ -221,9 +261,193 @@ pub fn plan_repo(
         topics,
         actions,
         rulesets: rule_plans,
+        ruleset_deletions,
         changes,
         notices,
     })
+}
+
+/// Fill in GitHub's defaults for every setting the configuration leaves out.
+///
+/// Authoritative mode feeds the result through the normal reconciler, so absent
+/// options are enforced with GitHub's defaults instead of being treated as
+/// "leave it alone".
+fn complete_repo_config(cfg: &RepoConfig) -> RepoConfig {
+    let visibility = cfg.visibility.unwrap_or(Visibility::Public);
+    RepoConfig {
+        name: cfg.name.clone(),
+        owner: cfg.owner.clone(),
+        description: Some(cfg.description.clone().unwrap_or_default()),
+        homepage: Some(cfg.homepage.clone().unwrap_or_default()),
+        topics: Some(cfg.topics.clone().unwrap_or_default()),
+        visibility: Some(visibility),
+        features: Some(complete_features(cfg.features.as_ref())),
+        is_template: Some(cfg.is_template.unwrap_or(false)),
+        is_archived: Some(cfg.is_archived.unwrap_or(false)),
+        // GitHub ignores `allow_forking` on private repositories.
+        allow_forking: (visibility != Visibility::Private)
+            .then(|| cfg.allow_forking.unwrap_or(true)),
+        pull: Some(complete_pull(cfg.pull.as_ref())),
+        actions: Some(complete_actions(cfg.actions.as_ref())),
+        rulesets: Some(
+            cfg.rulesets
+                .as_ref()
+                .map(|rulesets| {
+                    rulesets
+                        .iter()
+                        .map(|(key, ruleset)| (key.clone(), complete_ruleset(ruleset)))
+                        .collect()
+                })
+                .unwrap_or_default(),
+        ),
+    }
+}
+
+fn complete_features(features: Option<&FeaturesConfig>) -> FeaturesConfig {
+    let toggle = |feature: Option<&Toggle>, default: bool| Toggle {
+        enable: Some(feature.and_then(|toggle| toggle.enable).unwrap_or(default)),
+    };
+    FeaturesConfig {
+        wiki: Some(toggle(features.and_then(|f| f.wiki.as_ref()), true)),
+        issues: Some(toggle(features.and_then(|f| f.issues.as_ref()), true)),
+        projects: Some(toggle(features.and_then(|f| f.projects.as_ref()), true)),
+        discussions: Some(toggle(features.and_then(|f| f.discussions.as_ref()), false)),
+    }
+}
+
+fn complete_pull(pull: Option<&PullRequestConfig>) -> PullRequestConfig {
+    let merge = pull.and_then(|pull| pull.merge.as_ref());
+    let squash = pull.and_then(|pull| pull.squash.as_ref());
+    PullRequestConfig {
+        enable: Some(pull.and_then(|pull| pull.enable).unwrap_or(true)),
+        creation_policy: Some(
+            pull.and_then(|pull| pull.creation_policy)
+                .unwrap_or(PullRequestCreationPolicy::All),
+        ),
+        merge: Some(MergeConfig {
+            enable: Some(merge.and_then(|merge| merge.enable).unwrap_or(true)),
+            commit_title: Some(
+                merge
+                    .and_then(|merge| merge.commit_title)
+                    .unwrap_or(MergeCommitTitle::MergeMessage),
+            ),
+            commit_message: Some(
+                merge
+                    .and_then(|merge| merge.commit_message)
+                    .unwrap_or(MergeCommitMessage::PrTitle),
+            ),
+        }),
+        squash: Some(SquashConfig {
+            enable: Some(squash.and_then(|squash| squash.enable).unwrap_or(true)),
+            commit_title: Some(
+                squash
+                    .and_then(|squash| squash.commit_title)
+                    .unwrap_or(SquashCommitTitle::CommitOrPrTitle),
+            ),
+            commit_message: Some(
+                squash
+                    .and_then(|squash| squash.commit_message)
+                    .unwrap_or(SquashCommitMessage::CommitMessages),
+            ),
+        }),
+        rebase: Some(Toggle {
+            enable: Some(
+                pull.and_then(|pull| pull.rebase.as_ref())
+                    .and_then(|rebase| rebase.enable)
+                    .unwrap_or(true),
+            ),
+        }),
+        auto_merge: Some(pull.and_then(|pull| pull.auto_merge).unwrap_or(false)),
+        delete_branch_on_merge: Some(
+            pull.and_then(|pull| pull.delete_branch_on_merge)
+                .unwrap_or(false),
+        ),
+        update_branch: Some(pull.and_then(|pull| pull.update_branch).unwrap_or(false)),
+        web_commit_signoff_required: Some(
+            pull.and_then(|pull| pull.web_commit_signoff_required)
+                .unwrap_or(false),
+        ),
+    }
+}
+
+fn complete_actions(actions: Option<&ActionsConfig>) -> ActionsConfig {
+    let policy = actions
+        .and_then(|actions| actions.policy)
+        .unwrap_or(AllowedActions::All);
+    let selected = actions.and_then(|actions| actions.selected.as_ref());
+    let selected = (policy == AllowedActions::Selected).then(|| SelectedActionsConfig {
+        github_owned: Some(
+            selected
+                .and_then(|selected| selected.github_owned)
+                .unwrap_or(true),
+        ),
+        verified: Some(
+            selected
+                .and_then(|selected| selected.verified)
+                .unwrap_or(false),
+        ),
+        patterns: Some(
+            selected
+                .and_then(|selected| selected.patterns.clone())
+                .unwrap_or_default(),
+        ),
+    });
+    ActionsConfig {
+        enable: Some(actions.and_then(|actions| actions.enable).unwrap_or(true)),
+        policy: Some(policy),
+        selected,
+        default_token_permissions: Some(
+            actions
+                .and_then(|actions| actions.default_token_permissions)
+                .unwrap_or(WorkflowPermission::Read),
+        ),
+        allow_pr_approval: Some(
+            actions
+                .and_then(|actions| actions.allow_pr_approval)
+                .unwrap_or(false),
+        ),
+    }
+}
+
+fn complete_ruleset(ruleset: &RulesetConfig) -> RulesetConfig {
+    let target = ruleset.target.unwrap_or(RulesetTarget::Branch);
+    let conditions = if target == RulesetTarget::Push {
+        ruleset.conditions.clone()
+    } else {
+        // Match GitHub's ruleset UI: branch rulesets default to the default
+        // branch, tag rulesets to every tag.
+        let default_include = match target {
+            RulesetTarget::Branch => "~DEFAULT_BRANCH",
+            RulesetTarget::Tag => "~ALL",
+            RulesetTarget::Push => unreachable!("push rulesets have no ref_name conditions"),
+        };
+        let ref_name = ruleset
+            .conditions
+            .as_ref()
+            .and_then(|conditions| conditions.ref_name.as_ref());
+        Some(RulesetConditions {
+            ref_name: Some(RefNameCondition {
+                include: Some(
+                    ref_name
+                        .and_then(|ref_name| ref_name.include.clone())
+                        .unwrap_or_else(|| vec![default_include.to_string()]),
+                ),
+                exclude: Some(
+                    ref_name
+                        .and_then(|ref_name| ref_name.exclude.clone())
+                        .unwrap_or_default(),
+                ),
+            }),
+        })
+    };
+    RulesetConfig {
+        name: ruleset.name.clone(),
+        target: Some(target),
+        enforcement: Some(ruleset.enforcement.unwrap_or(Enforcement::Active)),
+        conditions,
+        bypass_actors: Some(ruleset.bypass_actors.clone().unwrap_or_default()),
+        rules: Some(ruleset.rules.clone().unwrap_or_default()),
+    }
 }
 
 /// Compute the `PATCH /repos` fields that differ from the live state.
@@ -884,18 +1108,26 @@ fn plan_rulesets(
     exists: bool,
     cfg: &RepoConfig,
     verbose: bool,
-) -> Result<(Vec<RulesetPlan>, Vec<Notice>)> {
-    let existing = if exists {
-        match &cfg.rulesets {
-            Some(_) => api.list_rulesets(owner, repo)?,
-            None if verbose => api.list_rulesets_optional(owner, repo)?.unwrap_or_default(),
-            None => Vec::new(),
+    authoritative: bool,
+) -> Result<(Vec<RulesetPlan>, Vec<RulesetDeletion>, Vec<Notice>)> {
+    let declares_rulesets = cfg
+        .rulesets
+        .as_ref()
+        .is_some_and(|rulesets| !rulesets.is_empty());
+    // In authoritative mode an empty repository ruleset list means "delete
+    // every live ruleset", so the list is needed even when nothing is declared.
+    let existing = if exists && (declares_rulesets || verbose || authoritative) {
+        if declares_rulesets {
+            api.list_rulesets(owner, repo)?
+        } else {
+            api.list_rulesets_optional(owner, repo)?.unwrap_or_default()
         }
     } else {
         Vec::new()
     };
 
     let mut plans = Vec::new();
+    let mut deletions = Vec::new();
     let mut notices = Vec::new();
 
     let Some(ruleset_cfgs) = &cfg.rulesets else {
@@ -904,7 +1136,7 @@ fn plan_rulesets(
                 notices.push(undeclared_ruleset_notice(summary));
             }
         }
-        return Ok((plans, notices));
+        return Ok((plans, deletions, notices));
     };
 
     let declared_names: BTreeSet<&str> = ruleset_cfgs
@@ -919,7 +1151,10 @@ fn plan_rulesets(
             .find(|summary| summary.name == name)
             .map(|summary| api.get_ruleset(owner, repo, summary.id))
             .transpose()?;
-        if verbose && let Some(current) = current.as_ref() {
+        if verbose
+            && !authoritative
+            && let Some(current) = current.as_ref()
+        {
             notices.extend(ruleset_notices(key, ruleset, current));
         }
         if let Some(plan) = plan_ruleset(key, name, ruleset, current.as_ref()) {
@@ -927,15 +1162,21 @@ fn plan_rulesets(
         }
     }
 
-    if verbose {
-        for summary in &existing {
-            if !declared_names.contains(summary.name.as_str()) {
-                notices.push(undeclared_ruleset_notice(summary));
-            }
+    for summary in &existing {
+        if declared_names.contains(summary.name.as_str()) {
+            continue;
+        }
+        if authoritative {
+            deletions.push(RulesetDeletion {
+                name: summary.name.clone(),
+                id: summary.id,
+            });
+        } else if verbose {
+            notices.push(undeclared_ruleset_notice(summary));
         }
     }
 
-    Ok((plans, notices))
+    Ok((plans, deletions, notices))
 }
 
 fn undeclared_ruleset_notice(summary: &RulesetSummary) -> Notice {
@@ -2221,5 +2462,229 @@ mod tests {
             ]),
         };
         assert!(plan_ruleset("main", "main", &cfg, Some(&current)).is_none());
+    }
+
+    #[test]
+    fn authoritative_config_fills_github_defaults() {
+        let cfg = complete_repo_config(&RepoConfig::default());
+
+        assert_eq!(cfg.visibility, Some(Visibility::Public));
+        assert_eq!(cfg.description.as_deref(), Some(""));
+        assert_eq!(cfg.homepage.as_deref(), Some(""));
+        assert_eq!(cfg.topics, Some(Vec::new()));
+        assert_eq!(cfg.is_template, Some(false));
+        assert_eq!(cfg.is_archived, Some(false));
+        assert_eq!(cfg.allow_forking, Some(true));
+
+        let features = cfg.features.as_ref().expect("features are completed");
+        assert_eq!(features.wiki.as_ref().unwrap().enable, Some(true));
+        assert_eq!(features.issues.as_ref().unwrap().enable, Some(true));
+        assert_eq!(features.projects.as_ref().unwrap().enable, Some(true));
+        assert_eq!(features.discussions.as_ref().unwrap().enable, Some(false));
+
+        let pull = cfg.pull.as_ref().expect("pull is completed");
+        assert_eq!(pull.enable, Some(true));
+        assert_eq!(pull.creation_policy, Some(PullRequestCreationPolicy::All));
+        let merge = pull.merge.as_ref().expect("merge is completed");
+        assert_eq!(merge.enable, Some(true));
+        assert_eq!(merge.commit_title, Some(MergeCommitTitle::MergeMessage));
+        assert_eq!(merge.commit_message, Some(MergeCommitMessage::PrTitle));
+        let squash = pull.squash.as_ref().expect("squash is completed");
+        assert_eq!(squash.enable, Some(true));
+        assert_eq!(
+            squash.commit_title,
+            Some(SquashCommitTitle::CommitOrPrTitle)
+        );
+        assert_eq!(
+            squash.commit_message,
+            Some(crate::config::SquashCommitMessage::CommitMessages)
+        );
+        assert_eq!(pull.rebase.as_ref().unwrap().enable, Some(true));
+        assert_eq!(pull.auto_merge, Some(false));
+        assert_eq!(pull.delete_branch_on_merge, Some(false));
+        assert_eq!(pull.update_branch, Some(false));
+        assert_eq!(pull.web_commit_signoff_required, Some(false));
+
+        let actions = cfg.actions.as_ref().expect("actions are completed");
+        assert_eq!(actions.enable, Some(true));
+        assert_eq!(actions.policy, Some(AllowedActions::All));
+        assert!(actions.selected.is_none());
+        assert_eq!(
+            actions.default_token_permissions,
+            Some(WorkflowPermission::Read)
+        );
+        assert_eq!(actions.allow_pr_approval, Some(false));
+
+        assert!(
+            cfg.rulesets
+                .as_ref()
+                .is_some_and(|rulesets| rulesets.is_empty())
+        );
+    }
+
+    #[test]
+    fn authoritative_config_keeps_declared_values() {
+        let cfg = complete_repo_config(&RepoConfig {
+            visibility: Some(Visibility::Private),
+            allow_forking: Some(false),
+            pull: Some(PullRequestConfig {
+                squash: Some(SquashConfig {
+                    enable: Some(false),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            actions: Some(ActionsConfig {
+                policy: Some(AllowedActions::Selected),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+
+        assert_eq!(cfg.visibility, Some(Visibility::Private));
+        assert_eq!(
+            cfg.allow_forking, None,
+            "private repositories have no forking setting"
+        );
+        assert_eq!(
+            cfg.pull
+                .as_ref()
+                .and_then(|pull| pull.squash.as_ref())
+                .and_then(|squash| squash.enable),
+            Some(false)
+        );
+
+        let actions = cfg.actions.as_ref().expect("actions are completed");
+        assert_eq!(actions.policy, Some(AllowedActions::Selected));
+        let selected = actions
+            .selected
+            .as_ref()
+            .expect("selected policy completes the allow-list");
+        assert_eq!(selected.github_owned, Some(true));
+        assert_eq!(selected.verified, Some(false));
+        assert_eq!(selected.patterns, Some(Vec::new()));
+    }
+
+    #[test]
+    fn authoritative_ruleset_defaults_to_the_default_branch_and_empty_lists() {
+        let cfg = complete_ruleset(&RulesetConfig::default());
+
+        assert_eq!(cfg.target, Some(RulesetTarget::Branch));
+        assert_eq!(cfg.enforcement, Some(Enforcement::Active));
+        let ref_name = cfg
+            .conditions
+            .as_ref()
+            .and_then(|conditions| conditions.ref_name.as_ref())
+            .expect("branch rulesets get default conditions");
+        assert_eq!(ref_name.include, Some(vec!["~DEFAULT_BRANCH".to_string()]));
+        assert_eq!(ref_name.exclude, Some(Vec::new()));
+        assert_eq!(cfg.bypass_actors.as_ref().map(Vec::len), Some(0));
+        assert_eq!(cfg.rules.as_ref().map(Vec::len), Some(0));
+    }
+
+    #[test]
+    fn authoritative_tag_ruleset_defaults_to_every_tag() {
+        let cfg = complete_ruleset(&RulesetConfig {
+            target: Some(RulesetTarget::Tag),
+            ..Default::default()
+        });
+        assert_eq!(
+            cfg.conditions
+                .as_ref()
+                .and_then(|conditions| conditions.ref_name.as_ref())
+                .and_then(|ref_name| ref_name.include.clone()),
+            Some(vec!["~ALL".to_string()])
+        );
+    }
+
+    #[test]
+    fn authoritative_push_ruleset_does_not_invent_conditions() {
+        let cfg = complete_ruleset(&RulesetConfig {
+            target: Some(RulesetTarget::Push),
+            ..Default::default()
+        });
+        assert!(cfg.conditions.is_none());
+    }
+
+    #[test]
+    fn authoritative_settings_enforce_defaults_and_clear_topics() {
+        let cfg = complete_repo_config(&RepoConfig::default());
+        let live = Repo {
+            description: Some("live".into()),
+            homepage: Some("https://live.example".into()),
+            has_wiki: Some(false),
+            has_issues: Some(false),
+            has_projects: Some(false),
+            has_discussions: Some(true),
+            is_template: Some(true),
+            archived: Some(true),
+            topics: vec!["live".into()],
+            ..Default::default()
+        };
+
+        let (patch, _) = settings_patch(&cfg, &live);
+        assert_eq!(
+            patch.get("description"),
+            Some(&Value::String(String::new()))
+        );
+        assert_eq!(patch.get("homepage"), Some(&Value::String(String::new())));
+        assert_eq!(patch.get("has_wiki"), Some(&Value::Bool(true)));
+        assert_eq!(patch.get("has_issues"), Some(&Value::Bool(true)));
+        assert_eq!(patch.get("has_projects"), Some(&Value::Bool(true)));
+        assert_eq!(patch.get("has_discussions"), Some(&Value::Bool(false)));
+        assert_eq!(patch.get("is_template"), Some(&Value::Bool(false)));
+        assert_eq!(patch.get("archived"), Some(&Value::Bool(false)));
+        assert_eq!(topics_change(&cfg, &live.topics).unwrap().to, "");
+    }
+
+    #[test]
+    fn authoritative_actions_clear_undeclared_patterns() {
+        let cfg = complete_actions(Some(&ActionsConfig {
+            policy: Some(AllowedActions::Selected),
+            ..Default::default()
+        }));
+        let perms = ActionsPermissions {
+            enabled: true,
+            allowed_actions: AllowedActions::Selected,
+        };
+        let sel = SelectedActions {
+            patterns_allowed: vec!["actions/*".into()],
+            ..Default::default()
+        };
+
+        let plan = plan_actions(&cfg, perms, WorkflowPermissions::default(), sel)
+            .expect("expected an actions plan");
+        let selected = plan.selected.expect("selected actions are planned");
+        assert_eq!(selected.patterns_allowed, Vec::<String>::new());
+    }
+
+    #[test]
+    fn authoritative_ruleset_plan_replaces_undeclared_rules_and_actors() {
+        let cfg = complete_ruleset(&RulesetConfig {
+            rules: Some(vec![rule("deletion")]),
+            ..Default::default()
+        });
+        let current = Ruleset {
+            id: 9,
+            name: "main".into(),
+            target: Some("branch".into()),
+            enforcement: "active".into(),
+            bypass_actors: Some(vec![json!({
+                "actor_type": "OrganizationAdmin",
+                "bypass_mode": "always"
+            })]),
+            conditions: Some(json!({
+                "ref_name": { "include": ["~DEFAULT_BRANCH"], "exclude": [] }
+            })),
+            rules: Some(vec![
+                json!({ "type": "deletion" }),
+                json!({ "type": "creation" }),
+            ]),
+        };
+
+        let plan = plan_ruleset("main", "main", &cfg, Some(&current)).expect("expected update");
+        assert_eq!(plan.id, Some(9));
+        assert_eq!(plan.body["bypass_actors"], json!([]));
+        assert_eq!(plan.body["rules"], json!([{ "type": "deletion" }]));
     }
 }

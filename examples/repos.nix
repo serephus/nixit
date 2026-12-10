@@ -1,7 +1,9 @@
 # A complete `nixit` configuration.
 #
 # Every supported option is shown below. Delete whatever you do not need: an
-# absent option is never touched, so partial configuration is safe.
+# absent option is never touched, so partial configuration is safe. Running
+# `nixit --authoritative` instead treats this file as the complete state:
+# absent options reset to GitHub defaults and undeclared live state is removed.
 #
 # See `examples/flake.nix` for a complete downstream flake that consumes this
 # file.
