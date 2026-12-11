@@ -124,9 +124,18 @@
             "rust-analyzer"
           ];
         };
-        cargoNix = crate2nix.tools.${system}.appliedCargoNix {
+        rustBuild = pkgs.rust-bin.stable.latest.minimal;
+
+        cargoNix = pkgs.callPackage (crate2nix.tools.${system}.generatedCargoNix {
           name = "nixit";
           src = ./.;
+        }) {
+          buildRustCrateForPkgs =
+            pkgs':
+            pkgs'.buildRustCrate.override {
+              rustc = rustBuild;
+              cargo = rustBuild;
+            };
         };
       in
       {
