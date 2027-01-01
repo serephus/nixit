@@ -43,11 +43,11 @@
         "pre-commit-hooks": "pre-commit-hooks"
       },
       "locked": {
-        "lastModified": 1797943180,
-        "narHash": "sha256-uiVcBB5SBfOLg903P/eRRH0Q3Pe/9TFUiOQLfDWADkk=",
+        "lastModified": 1798376716,
+        "narHash": "sha256-G41dPAdtm7N5+lAweaIeVT1uybji9xyJCdVTB9xLoS0=",
         "owner": "nix-community",
         "repo": "crate2nix",
-        "rev": "493e9c51960cf44489f9ff23c4bd73e817359fbf",
+        "rev": "11d1ee41b8ef748ac445a3a26825e3e4e706949e",
         "type": "github"
       },
       "original": {
